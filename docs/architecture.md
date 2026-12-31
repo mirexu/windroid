@@ -7,7 +7,7 @@
 
 **每个 Windows 进程就是一个普通的 Android/Linux 进程**：它的地址空间里放着 Windows PE 程序、原版 `ntdll.dll` 和我们的用户态 NT 内核 `wnkernel`。Windows 程序执行 `svc #imm` 时被内核规则（seccomp + SIGSYS）交回用户态，`wnkernel` 按**服务号**查表、执行**按 `Nt*` 名字注册**的处理函数，再把结果写回寄存器。Windows 的加载器、系统进程和 Win32 子系统全部由微软自己的用户态二进制完成；我们只提供它们期待的内核行为。
 
-这与 iDroid 在 Android 上运行 iOS 的思路同构：不 Root、不虚拟机、不翻译 ARM64 指令、不修改 Windows 用户态二进制。
+这条路线不 Root、不虚拟机、不翻译 ARM64 指令、不修改 Windows 用户态二进制；WinDroid 是独立设计、独立实现的工程，不依赖任何同类项目的代码或运行库。
 
 ## 2. 范围与非目标
 
@@ -34,7 +34,7 @@
 4. **一个会话一个真相源**：跨 Windows 进程的对象（窗口、句柄、进程/线程表、命名对象）放在 session 共享内存，由单线程事件循环或明确的锁协议维护，避免多进程各算各的。
 5. **外部边界最小化**：Android 壳只通过版本化的控制套接字和共享内存与内核会话交互。
 6. **先原生 ARM64，再 x64/x86**；先控制台，再桌面；每一阶段有真机可演示的退出标准。
-7. **Clean-room**：自研路线不复制 PocketNT/iDroid/Wine/ReactOS 代码；研究文档只记录事实并注明出处（ADR-0002）。
+7. **Clean-room**：自研路线不复制其他同类项目、Wine/ReactOS 的代码；文档只记录事实并注明出处（ADR-0002）。
 8. **可测试的核心**：与 Android 无关的算法（PE 解析、桩解码、服务表、后来的地址空间/句柄表）放在可在 PC 上单元测试的 `windroid_core`；Android 专属部分做薄适配层。
 
 ## 4. 系统总览
@@ -96,6 +96,7 @@ flowchart TB
 3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
 4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
 - 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
+- **当前实现进度（宿主可测试部分）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及首批 NT 处理器所在的 `NtKernel`（`include/windroid/nt_kernel.hpp`）。**尚未实现**：Android 侧 seccomp 规则、`SIGSYS` 处理、备用信号栈、`ucontext_t` ↔ `TrapFrame` 映射与 `SyscallCall` 装配，因此本节的宿主集成仍待完成。
 
 ### 5.3 进程创建
 
@@ -111,6 +112,7 @@ flowchart TB
 
 ### 5.5 地址空间与内存
 
+- **当前实现进度（M1 纯记账模型）**：`windroid_core` 已实现 `AddressSpace`（`include/windroid/address_space.hpp`）与 6 个首批 NT 处理器（`NtTerminateProcess`、`NtAllocateVirtualMemory`、`NtFreeVirtualMemory`、`NtProtectVirtualMemory`、`NtQueryVirtualMemory`、`NtQuerySystemInformation`）。它维护规范化区域表（保留/提交/空闲、保护属性、allocation 归属与初始保护），不调用 `mmap`/`mprotect`、不触碰页表、类型恒为 `MEM_PRIVATE`；与 Windows 语义的逐项差异、已实现规则与限制见研究笔记 [内存模型与地址空间](research/memory-model.md)。
 - `AddressSpace` 维护 Region 表：`[基址, 长度)`、状态（`MEM_FREE`/`MEM_RESERVE`/`MEM_COMMIT`）、保护属性、类型（`MEM_IMAGE`/`MEM_MAPPED`/`MEM_PRIVATE`）。`NtAllocateVirtualMemory`/`NtFreeVirtualMemory`/`NtProtectVirtualMemory`/`NtQueryVirtualMemory` 全部在此模型上实现。
 - 后备存储：`MEM_PRIVATE` 用宿主匿名 `mmap`；`MEM_IMAGE`/`MEM_MAPPED` 用文件映射，多个进程映射同一 Windows 映像时共享清洁页。保护位翻译为宿主 `mprotect`；guard/no-access 页用 `PROT_NONE` 加故障处理。
 - **待定问题**：Linux 用户态拿不到 guest 缺页异常（除非用 `userfaultfd` 或 `SIGSEGV` 补页）。首个原型对提交内存采取“分配即映射、按需触碰为零页”的务实策略，并在 RFC 中评估 `userfaultfd`/`SIGSEGV` 补页的可行性与 Android 内核限制。
@@ -181,11 +183,11 @@ WinDroid/
 ├─ README.md / LICENSE / 社区文档
 ├─ docs/                 架构、愿景、路线图、ADR、研究笔记、术语表
 ├─ include/windroid/     可移植核心头文件（host 与 Android 共用）
-├─ src/                  windroid_core：PE/桩解码/系统调用表（后续：地址空间、对象、句柄表）
+├─ src/                  windroid_core：PE/桩解码/系统调用表/trap 分派/地址空间/NtKernel 首批处理器（后续：对象、句柄表、真实后备存储）
 ├─ tests/                宿主单元测试（CTest；不依赖 Android）
 ├─ app/                  Android 壳（Kotlin + JNI + 前台服务 + 引导下载）——待建
 ├─ host/                 Android native：trap 层、seccomp、会话守护、fork 服务器——待建
-├─ system/               内核语义：对象、句柄、内存、等待、文件系统、注册表——待建
+├─ system/               内核语义：对象、句柄、内存、等待、文件系统、注册表——待建（M1 首批内存/查询处理器以纯记账模型暂驻 windroid_core）
 ├─ win32k/               窗口/消息/GDI/DWM/UMD——待建
 ├─ media/               Android 帧缓冲/输入/音频侧车——待建
 └─ .github/              CI、模板、协作配置
@@ -196,7 +198,7 @@ WinDroid/
 ## 10. 构建与测试策略
 
 - Host 单元测试：CMake ≥ 3.22 + C++20，GitHub Actions 在 Ubuntu（GCC、Clang）与 Windows（MSVC）上构建并运行 `ctest`（见 `.github/workflows/ci.yml`）。
-- Android 交叉编译：NDK r27+ 的 `arm64-v8a`；后续加 CI job 做编译检查，不在 CI 里跑真机。
+- Android 交叉编译：NDK r27+ 的 `arm64-v8a`；CI 已加入 `android-arm64` job，用 NDK 编译 `windroid_core` 做编译检查（尚未纳入 `host/`、`system/`，也不在 CI 里跑真机）。
 - 真机验证：每个里程碑都需要一台真实 ARM64 手机上的演示与录像/日志；Android 模拟器不能验证本项目的关键假设，不作为验收依据。
 - 测试风格：core 模块先写失败用例再实现；解析不可信输入必须有截断/畸形样本；所有退出标准必须可复现。
 
@@ -218,4 +220,4 @@ WinDroid/
 
 - [愿景与定位](vision.md) · [路线图](roadmap.md) · [术语表](glossary.md)
 - ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 GPL-3.0](adr/0003-license-gpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md)
-- 研究笔记：[可行性调研](research/feasibility.md) · [PocketNT 分支合规指南（备选路线）](research/fork-pocketnt.md)
+- 研究笔记：[内存模型与地址空间](research/memory-model.md)

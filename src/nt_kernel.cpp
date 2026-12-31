@@ -1,0 +1,339 @@
+#include "windroid/nt_kernel.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "windroid/nt_status.hpp"
+
+namespace windroid {
+namespace {
+
+static_assert(sizeof(std::uintptr_t) == sizeof(std::uint64_t),
+              "WinDroid requires a 64-bit host (AArch64 Android or 64-bit desktop tests)");
+
+// The kernel whose dispatch() is currently running on this thread. Handlers
+// are plain function pointers in the SyscallTable, so they find their kernel
+// through this thread-local pointer. Cleared on return even on failure paths.
+thread_local NtKernel* g_current_kernel = nullptr;
+
+constexpr std::uint32_t state_to_u32(RegionState state) noexcept {
+    switch (state) {
+        case RegionState::Free:
+            return kMemFree;
+        case RegionState::Reserve:
+            return kMemReserve;
+        case RegionState::Commit:
+            return kMemCommit;
+    }
+    return 0;
+}
+
+void put_u32(std::byte* raw, std::size_t offset, std::uint32_t value) noexcept {
+    for (int i = 0; i < 4; ++i) {
+        raw[offset + static_cast<std::size_t>(i)] =
+            static_cast<std::byte>((value >> (8 * i)) & 0xFFu);
+    }
+}
+
+void put_u64(std::byte* raw, std::size_t offset, std::uint64_t value) noexcept {
+    for (int i = 0; i < 8; ++i) {
+        raw[offset + static_cast<std::size_t>(i)] =
+            static_cast<std::byte>((value >> (8 * i)) & 0xFFu);
+    }
+}
+
+bool read_guest_u64(std::uint64_t address, std::uint64_t& value) noexcept {
+    if (address == 0) {
+        return false;
+    }
+    std::memcpy(&value, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)),
+                sizeof(value));
+    return true;
+}
+
+bool write_guest_u64(std::uint64_t address, std::uint64_t value) noexcept {
+    if (address == 0) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), &value,
+                sizeof(value));
+    return true;
+}
+
+bool write_guest_u32(std::uint64_t address, std::uint32_t value) noexcept {
+    if (address == 0) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), &value,
+                sizeof(value));
+    return true;
+}
+
+bool write_guest_bytes(std::uint64_t address, const void* data, std::size_t size) noexcept {
+    if (address == 0) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)), data, size);
+    return true;
+}
+
+}  // namespace
+
+NtKernel::NtKernel(const NtKernelOptions& options)
+    : syscalls_(),
+      address_space_(options.address_space),
+      trap_(syscalls_, options.trace_sink, options.trace_user_data) {
+    register_builtin_handlers();
+}
+
+void NtKernel::register_builtin_handlers() {
+    // Registered strictly by export name; service numbers come from the
+    // target image via SyscallTable::bind_image.
+    (void)syscalls_.register_handler("NtTerminateProcess", &NtKernel::handle_terminate_process);
+    (void)syscalls_.register_handler("NtAllocateVirtualMemory",
+                                     &NtKernel::handle_allocate_virtual_memory);
+    (void)syscalls_.register_handler("NtFreeVirtualMemory", &NtKernel::handle_free_virtual_memory);
+    (void)syscalls_.register_handler("NtProtectVirtualMemory",
+                                     &NtKernel::handle_protect_virtual_memory);
+    (void)syscalls_.register_handler("NtQueryVirtualMemory",
+                                     &NtKernel::handle_query_virtual_memory);
+    (void)syscalls_.register_handler("NtQuerySystemInformation",
+                                     &NtKernel::handle_query_system_information);
+}
+
+TrapOutcome NtKernel::dispatch(TrapFrame& frame, std::uint32_t instruction) noexcept {
+    NtKernel* const previous = g_current_kernel;
+    g_current_kernel = this;
+    const TrapOutcome outcome = trap_.dispatch(frame, instruction);
+    g_current_kernel = previous;
+    return outcome;
+}
+
+std::uint64_t NtKernel::handle_terminate_process(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    const std::uint64_t process = call.arguments[0];
+    // M1 models only the current process. Windows' NtTerminateProcess also
+    // accepts NULL as "the current process"; a real handle table arrives in M2.
+    if (process != kCurrentProcessHandle && process != 0) {
+        return kStatusInvalidHandle;
+    }
+    kernel->termination_requested_ = true;
+    kernel->exit_status_ = static_cast<std::uint32_t>(call.arguments[1]);
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_allocate_virtual_memory(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    if (call.arguments[0] != kCurrentProcessHandle) {
+        return kStatusInvalidHandle;
+    }
+    // x1 = PVOID* BaseAddress, x2 = ULONG_PTR ZeroBits (ignored in M1),
+    // x3 = PSIZE_T RegionSize, x4 = ULONG AllocationType, x5 = ULONG Protect.
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    if (!read_guest_u64(call.arguments[1], base) || !read_guest_u64(call.arguments[3], size)) {
+        return kStatusAccessViolation;
+    }
+    const std::uint32_t allocation_type = static_cast<std::uint32_t>(call.arguments[4]);
+    const std::uint32_t protection = static_cast<std::uint32_t>(call.arguments[5]);
+    const std::uint32_t status =
+        kernel->address_space_.allocate(&base, &size, allocation_type, protection);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+    if (!write_guest_u64(call.arguments[1], base) ||
+        !write_guest_u64(call.arguments[3], size)) {
+        // Best-effort rollback so a failed call leaves no hidden allocation.
+        std::uint64_t rollback_base = base;
+        std::uint64_t rollback_size = 0;
+        if ((allocation_type & kMemReserve) != 0) {
+            (void)kernel->address_space_.free(&rollback_base, &rollback_size, kMemRelease);
+        } else {
+            rollback_size = size;
+            (void)kernel->address_space_.free(&rollback_base, &rollback_size, kMemDecommit);
+        }
+        return kStatusAccessViolation;
+    }
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_free_virtual_memory(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    if (call.arguments[0] != kCurrentProcessHandle) {
+        return kStatusInvalidHandle;
+    }
+    // x1 = PVOID* BaseAddress, x2 = PSIZE_T RegionSize, x3 = ULONG FreeType.
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    if (!read_guest_u64(call.arguments[1], base) || !read_guest_u64(call.arguments[2], size)) {
+        return kStatusAccessViolation;
+    }
+    const std::uint32_t free_type = static_cast<std::uint32_t>(call.arguments[3]);
+    const std::uint32_t status = kernel->address_space_.free(&base, &size, free_type);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+    if (!write_guest_u64(call.arguments[1], base) || !write_guest_u64(call.arguments[2], size)) {
+        return kStatusAccessViolation;
+    }
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_protect_virtual_memory(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    if (call.arguments[0] != kCurrentProcessHandle) {
+        return kStatusInvalidHandle;
+    }
+    // x1 = PVOID* BaseAddress, x2 = PSIZE_T RegionSize, x3 = ULONG NewProtect,
+    // x4 = PULONG OldProtect.
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    if (!read_guest_u64(call.arguments[1], base) || !read_guest_u64(call.arguments[2], size)) {
+        return kStatusAccessViolation;
+    }
+    const std::uint32_t new_protection = static_cast<std::uint32_t>(call.arguments[3]);
+    std::uint32_t old_protection = 0;
+    const std::uint32_t status =
+        kernel->address_space_.protect(&base, &size, new_protection, &old_protection);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+    if (!write_guest_u64(call.arguments[1], base) || !write_guest_u64(call.arguments[2], size) ||
+        !write_guest_u32(call.arguments[4], old_protection)) {
+        return kStatusAccessViolation;
+    }
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_query_virtual_memory(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    if (call.arguments[0] != kCurrentProcessHandle) {
+        return kStatusInvalidHandle;
+    }
+    // x1 = PVOID BaseAddress, x2 = MEMORY_INFORMATION_CLASS, x3 = PVOID Buffer,
+    // x4 = SIZE_T Length, x5 = PSIZE_T ReturnLength (optional).
+    const std::uint64_t address = call.arguments[1];
+    const std::uint32_t info_class = static_cast<std::uint32_t>(call.arguments[2]);
+    const std::uint64_t buffer = call.arguments[3];
+    const std::uint64_t length = call.arguments[4];
+    const std::uint64_t return_length = call.arguments[5];
+
+    if (info_class != 0u) {  // MemoryBasicInformation
+        return kStatusInvalidInfoClass;
+    }
+    constexpr std::size_t kMbiSize = 48;
+    if (length < kMbiSize) {
+        return kStatusInfoLengthMismatch;
+    }
+    if (buffer == 0) {
+        return kStatusAccessViolation;
+    }
+    MemoryInfo info;
+    const std::uint32_t status = kernel->address_space_.query(address, info);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+
+    // MEMORY_BASIC_INFORMATION on 64-bit Windows (48 bytes):
+    //   0  PVOID  BaseAddress
+    //   8  PVOID  AllocationBase
+    //   16 DWORD  AllocationProtect
+    //   20 WORD   PartitionId (+ 2 bytes padding)
+    //   24 SIZE_T RegionSize
+    //   32 DWORD  State
+    //   36 DWORD  Protect
+    //   40 DWORD  Type
+    //   44 4 bytes padding
+    std::byte raw[kMbiSize] = {};
+    put_u64(raw, 0, info.base);
+    put_u64(raw, 8, info.allocation_base);
+    put_u32(raw, 16, info.allocation_protection);
+    put_u64(raw, 24, info.region_size);
+    put_u32(raw, 32, state_to_u32(info.state));
+    put_u32(raw, 36, info.protection);
+    put_u32(raw, 40, info.type);
+    if (!write_guest_bytes(buffer, raw, kMbiSize)) {
+        return kStatusAccessViolation;
+    }
+    if (return_length != 0 && !write_guest_u64(return_length, kMbiSize)) {
+        return kStatusAccessViolation;
+    }
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_query_system_information(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    // x0 = SYSTEM_INFORMATION_CLASS, x1 = PVOID Buffer, x2 = ULONG Length,
+    // x3 = PULONG ReturnLength (optional).
+    const std::uint32_t info_class = static_cast<std::uint32_t>(call.arguments[0]);
+    const std::uint64_t buffer = call.arguments[1];
+    const std::uint64_t length = call.arguments[2];
+    const std::uint64_t return_length = call.arguments[3];
+
+    if (info_class != 0u) {  // SystemBasicInformation
+        return kStatusNotImplemented;
+    }
+    constexpr std::size_t kSbiSize = 64;
+    if (length < kSbiSize) {
+        return kStatusInfoLengthMismatch;
+    }
+    if (buffer == 0) {
+        return kStatusAccessViolation;
+    }
+    const AddressSpaceConfig& config = kernel->address_space_.config();
+
+    // SYSTEM_BASIC_INFORMATION on 64-bit Windows (64 bytes):
+    //   0  ULONG     Reserved
+    //   4  ULONG     TimerResolution
+    //   8  ULONG     PageSize
+    //   12 ULONG     NumberOfPhysicalPages
+    //   16 ULONG     LowestPhysicalPageNumber
+    //   20 ULONG     HighestPhysicalPageNumber
+    //   24 ULONG     AllocationGranularity
+    //   28 4 bytes padding
+    //   28->32 ULONG_PTR MinimumUserModeAddress
+    //   40 ULONG_PTR MaximumUserModeAddress
+    //   48 ULONG_PTR ActiveProcessorsAffinityMask
+    //   56 CCHAR     NumberOfProcessors
+    //   57 7 bytes padding
+    std::byte raw[kSbiSize] = {};
+    put_u32(raw, 0, 0);        // Reserved
+    put_u32(raw, 4, 156250);   // TimerResolution: standard 15.625 ms tick (placeholder)
+    put_u32(raw, 8, static_cast<std::uint32_t>(config.page_size));
+    put_u32(raw, 12, 0);       // NumberOfPhysicalPages: not modelled yet
+    put_u32(raw, 16, 0);       // LowestPhysicalPageNumber: not modelled yet
+    put_u32(raw, 20, 0);       // HighestPhysicalPageNumber: not modelled yet
+    put_u32(raw, 24, static_cast<std::uint32_t>(config.allocation_granularity));
+    put_u64(raw, 32, config.minimum_address);
+    put_u64(raw, 40, config.limit_address);
+    put_u64(raw, 48, 1ull);    // ActiveProcessorsAffinityMask: one CPU modelled
+    raw[56] = std::byte{1};    // NumberOfProcessors
+    if (!write_guest_bytes(buffer, raw, kSbiSize)) {
+        return kStatusAccessViolation;
+    }
+    if (return_length != 0 && !write_guest_u64(return_length, kSbiSize)) {
+        return kStatusAccessViolation;
+    }
+    return kStatusSuccess;
+}
+
+}  // namespace windroid

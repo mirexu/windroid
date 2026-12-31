@@ -46,5 +46,5 @@ body:
     attributes:
       label: 检查
       options:
-        - label: 我理解本项目为 clean-room 实现，不会复制 PocketNT/iDroid/Wine/ReactOS 等项目的源码
+        - label: 我理解本项目为 clean-room 实现，不会复制其他同类用户态 Windows 兼容项目、Wine、ReactOS 等项目的源码
           required: true

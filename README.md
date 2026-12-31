@@ -12,11 +12,11 @@
 
 </div>
 
-> **项目状态：pre-alpha（架构阶段）。** 目前仓库里是架构文档、决策记录、社区规范和**第一个可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表），**还没有 APK**。想现在就在手机上运行 Windows 程序，请直接使用 [PocketNT](https://github.com/everettjf/PocketNT)。
+> **项目状态：pre-alpha（架构 + 宿主内核原型）。** 目前仓库里是架构文档、决策记录、社区规范和**可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表、地址空间模型、trap 分派与首批 NT 处理器，40 个宿主单元测试在 CI 通过；含 Android NDK `arm64-v8a` 交叉编译检查），**还没有 APK，也尚未在真机上运行任何 PE**。
 
 ## 这是什么
 
-WinDroid 想用 **iDroid 的方式**运行 Windows：
+WinDroid 想用**用户态 NT 内核**的方式运行 Windows：
 
 - **不 Root、不解锁 Bootloader、不跑虚拟机、不装 Wine**。
 - 每个 Windows 进程就是一个普通的 Android/Linux 进程；进程里有原版 Windows 程序、原版 `ntdll.dll`，以及我们用 C++ 写的用户态 NT 内核 `wnkernel`。
@@ -24,14 +24,9 @@ WinDroid 想用 **iDroid 的方式**运行 Windows：
 - 加载器、`smss`/`csrss`/`services` 等系统进程、Win32 子系统都由**微软自己的用户态二进制**完成——我们只补上它们期待的内核行为。
 - 首阶段只支持 ARM64 原生程序；x64/x86 计划交给 Windows 11 Arm 自带的 Prism（不自己写指令翻译器）。
 
-### 为什么相信它可行
+### 独立实现
 
-| 先例 | 它证明了什么 |
-| --- | --- |
-| [iDroid](https://github.com/tiann/iDroid) | 普通 Android App 里用用户态内核（`ikernel`）可以跑起另一个系统的完整用户态；20 多天从首个提交到多个公开版本，社区+AI 协作可以极快推进 |
-| [PocketNT](https://github.com/everettjf/PocketNT) | 同样的方法对 Windows 成立：用户态 NT 内核 + 原版 `ntdll` 加载器 + Prism，可以运行 Windows 11 Arm 用户态程序 |
-
-WinDroid 不是 PocketNT 的分支，而是独立实现（[ADR-0002](docs/adr/0002-clean-room-from-scratch.md)）；详细调研见 [docs/research/](docs/research/)。
+WinDroid 是独立设计、独立实现的用户态 NT 内核项目（[ADR-0002](docs/adr/0002-clean-room-from-scratch.md)）：**不依赖任何同类项目的代码、运行库、分支或发行版**。我们借鉴公开资料中经过验证的方法论和 ABI 事实，但架构、接口、实现与发布都由本项目自主维护。
 
 ## 架构一览
 
@@ -59,9 +54,9 @@ flowchart TB
 
 | 已有 | 还没有 |
 | --- | --- |
-| 架构设计、5 篇 ADR、路线图、术语表、可行性调研 | **可安装的 APK** |
-| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表 | Android 壳、trap 层、会话守护、fork 服务器 |
-| 宿主单元测试（畸形输入、冲突检测、分派行为） | 真正的 NT 处理器、地址空间、对象/句柄管理 |
+| 架构设计、5 篇 ADR、路线图、术语表 | **可安装的 APK** |
+| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表、地址空间模型、TrapFrame 与 `SvcTrap`、`NtKernel` 与首批 NT 处理器 | Android 壳、seccomp/signal 集成、会话守护、fork 服务器 |
+| 宿主单元测试（畸形输入、冲突检测、分派行为、内存语义、NT 处理器） | 对象/句柄管理、加载器、系统进程 |
 | CI（Ubuntu GCC/Clang + Windows MSVC）、Issue/PR 模板、社区规范 | 真机验证、镜像下载/解包、图形与音频 |
 
 逐项任务与退出标准见 **[roadmap](docs/roadmap.md)**。
@@ -76,7 +71,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。Android NDK 交叉编译、真机演示会在 M0/M1 逐步加入（见路线图）。
+当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。CI 已包含 Android NDK `arm64-v8a` 交叉编译 job（仅编译 `windroid_core`，不在 CI 运行真机）；seccomp/SIGSYS 接入、Android 壳与真机演示会在 M1 逐步加入（见路线图）。
 
 ## 文档地图
 
@@ -86,8 +81,8 @@ ctest --test-dir build -C Release --output-on-failure
 | [docs/vision.md](docs/vision.md) | 为什么做、与既有方案的关系、成功标准 |
 | [docs/roadmap.md](docs/roadmap.md) | M0–M6 里程碑、任务清单、退出标准 |
 | [docs/glossary.md](docs/glossary.md) | NT/Android/项目术语 |
+| [docs/research/memory-model.md](docs/research/memory-model.md) | M1 内存模型与地址空间：已实现的记账语义、首批 NT 处理器、与 Windows 的差异和已知限制 |
 | [docs/adr/](docs/adr/) | 架构决策记录（路线、clean-room、许可证、Prism、服务号绑定） |
-| [docs/research/](docs/research/) | 可行性调研、iDroid/PocketNT 案例、合规分支指南（备选路线） |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 如何参与、开发环境、代码风格、DCO |
 | [GOVERNANCE.md](GOVERNANCE.md) | 治理、共识与 RFC 流程 |
 | [SECURITY.md](SECURITY.md) | 威胁模型与漏洞报告 |
@@ -97,7 +92,7 @@ ctest --test-dir build -C Release --output-on-failure
 这个项目需要**内核/C++、Android 系统、图形、测试、文档与真实设备验证**等各类贡献。第一次参与可以从 [`good first issue`](https://github.com/mirexu/windroid/labels/good%20first%20issue) 或路线图里认领一项任务开始；也欢迎在 [Discussions](https://github.com/mirexu/windroid/discussions) 提出 RFC 与问题。
 
 - 提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，提交需带 DCO `Signed-off-by`（`git commit -s`）。
-- 本项目为 clean-room 实现：**请勿粘贴 PocketNT、iDroid、Wine、ReactOS 等项目的源码**。
+- 本项目为 clean-room 实现：**请勿粘贴其他同类项目、Wine、ReactOS 等项目的源码**。
 - AI 辅助贡献欢迎，但提交者需对结果负责，并在 PR 中如实说明。
 
 ## 安全提示
@@ -107,13 +102,13 @@ WinDroid **不是安全沙箱**。Windows 程序以 App 的 Linux UID 运行，�
 ## 许可与致谢
 
 - 代码与文档以 [GPL-3.0](LICENSE) 发布（[ADR-0003](docs/adr/0003-license-gpl-3.0.md)）。项目不包含、不分发任何微软文件；Windows 镜像由用户自备并从微软合法渠道获取。
-- 感谢 [iDroid](https://github.com/tiann/iDroid) 与 [PocketNT](https://github.com/everettjf/PocketNT) 的开创性工作；WinDroid 的研究文档记录了它们的公开信息，代码独立实现。
+- 感谢所有公开分享 NT 内部机制、系统调用 ABI 与用户态内核实践的开源社区与研究者；WinDroid 的代码独立实现，不依赖任何同类项目。
 - “WinDroid”为工作名，若与既有项目/商标冲突将在发布前调整。
 
 ---
 
 ### English summary
 
-**WinDroid** is an open-source (GPL-3.0) project to run Windows programs natively on ordinary ARM64 Android phones **without root or a VM**, in the spirit of iDroid: a user-mode NT kernel (`wnkernel`) inside a normal app. Each Windows process is a Linux process; guest `svc` instructions are trapped and dispatched to handlers registered by `Nt*` name, with service numbers discovered dynamically from the image's `ntdll.dll`/`win32u.dll` stubs. Real Windows user-mode binaries (including Microsoft's loader) do the rest. x64/x86 support is planned via Windows 11 Arm's Prism, not a custom translator.
+**WinDroid** is an open-source (GPL-3.0) project to run Windows programs natively on ordinary ARM64 Android phones **without root or a VM**, using a user-mode NT kernel (`wnkernel`) inside a normal app. Each Windows process is a Linux process; guest `svc` instructions are trapped and dispatched to handlers registered by `Nt*` name, with service numbers discovered dynamically from the image's `ntdll.dll`/`win32u.dll` stubs. Real Windows user-mode binaries (including Microsoft's loader) do the rest. x64/x86 support is planned via Windows 11 Arm's Prism, not a custom translator. WinDroid is an independent implementation: it does not depend on any other project's code, runtime or fork.
 
-**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the first host-testable C++20 core module (PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table with tests) is implemented and built in CI. There is **no APK yet**. See [docs/architecture.md](docs/architecture.md) and [docs/roadmap.md](docs/roadmap.md) (Chinese; English translations welcome) to contribute.
+**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the host-testable C++20 core (`windroid_core`: PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table, `TrapFrame`/`SvcTrap` dispatch, bookkeeping `AddressSpace` model, and the first `NtKernel` handlers) is implemented with 40 unit tests passing in CI on Linux (GCC/Clang) and Windows (MSVC), plus an Android NDK `arm64-v8a` cross-compile check. Android integration (seccomp/`SIGSYS`, signal stack, host backing) is not implemented, and there is **no APK or on-device PE execution yet**. See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md) and [docs/research/memory-model.md](docs/research/memory-model.md) (Chinese; English translations welcome) to contribute.

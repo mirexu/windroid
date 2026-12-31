@@ -26,7 +26,5 @@
 | RPC4 / COM | Windows 的远程过程调用与组件对象模型；后续用户态子系统底座。 |
 | PnP / WNF | Plug and Play / Windows Notification Facility，启动链与系统组件依赖的数据/通知机制。 |
 | 清洁室（Clean-room） | 不复制受版权保护代码、仅根据公开规范/事实/独立实现完成的自研方式（ADR-0002）。 |
-| PocketNT | 已存在的用户态 NT 内核开源项目（GPL-3.0），本项目的可行性先例与研究来源，但 WinDroid 不是它的分支。 |
-| iDroid | 在普通 Android 手机上以用户态 XNU 内核运行 iOS 的开源项目，本项目的方法论参照。 |
 | W^X | 内存页“可写与可执行互斥”的安全策略；Android 上影响 guest 代码页映射方式。 |
 | PhantomProcessKiller | Android 12+ 限制应用 fork 过多子进程的机制，可能导致会话进程被回收，需真机验证与应对。 |
