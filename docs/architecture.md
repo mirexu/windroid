@@ -1,0 +1,221 @@
+# 架构设计（Architecture）
+
+> 状态：Draft v0.1 · 2026-12-31
+> 本文是 WinDroid 的总架构契约。代码与 RFC 与本文件冲突时，以更新的 ADR 为准；ADR 编号见 [docs/adr/](adr/)。
+
+## 1. 一句话架构
+
+**每个 Windows 进程就是一个普通的 Android/Linux 进程**：它的地址空间里放着 Windows PE 程序、原版 `ntdll.dll` 和我们的用户态 NT 内核 `wnkernel`。Windows 程序执行 `svc #imm` 时被内核规则（seccomp + SIGSYS）交回用户态，`wnkernel` 按**服务号**查表、执行**按 `Nt*` 名字注册**的处理函数，再把结果写回寄存器。Windows 的加载器、系统进程和 Win32 子系统全部由微软自己的用户态二进制完成；我们只提供它们期待的内核行为。
+
+这与 iDroid 在 Android 上运行 iOS 的思路同构：不 Root、不虚拟机、不翻译 ARM64 指令、不修改 Windows 用户态二进制。
+
+## 2. 范围与非目标
+
+### 2.1 目标（随时间逐步交付）
+
+- 普通 ARM64 Android 应用（minSdk 29 / Android 10，初始目标）内运行 Windows 11 Arm 用户态程序。
+- 使用用户自备的合法 Windows 镜像（运行时下载/导入并在端上解包校验；仓库不分发微软文件）；端上不要求 Root。
+- 先 ARM64 原生程序（`cmd.exe`、控制台工具等），再 x64/x86（依赖 Windows 11 Arm 的 Prism，见 ADR-0004），再到 Win32 图形桌面与常用软件。
+- 文档、ADR、测试与 CI 同步演进；社区可参与、可评审、可复现。
+
+### 2.2 非目标（当前阶段明确不做）
+
+- 不运行 Windows 内核模式驱动、不提供反作弊/DRM 绕过、不承诺内核级安全软件可用。
+- 不做 Android 虚拟机/容器、不依赖 Root、不要求解锁 Bootloader。
+- 不实现 x86/x64 指令翻译器（Prism 由微软运行时提供）。
+- 不承诺 Windows 11 的 Store/UWP/打包应用、Windows Update、完整系统设置。
+- 不以 ReactOS/Wine 的二进制或源码作为内核实现。
+
+## 3. 设计原则
+
+1. **用户态优先**：能在 Linux 进程内实现的内核语义，绝不放进 Root、虚拟机或内核模块。
+2. **按名字绑定、不硬编码服务号**：Windows 内部版本会改变服务号。我们从目标镜像的 `ntdll.dll`/`win32u.dll` 导出桩中读取服务号，启动时绑定到按 `Nt*` 名字注册的处理器（ADR-0005）。
+3. **让微软的代码做微软的事**：PE 加载、DLL 解析、TEB/PEB 布局约束下的初始化、ALPC/COM 等用户态逻辑尽量由原版 Windows 二进制完成；`wnkernel` 专注于它们无法自己完成的内核语义。
+4. **一个会话一个真相源**：跨 Windows 进程的对象（窗口、句柄、进程/线程表、命名对象）放在 session 共享内存，由单线程事件循环或明确的锁协议维护，避免多进程各算各的。
+5. **外部边界最小化**：Android 壳只通过版本化的控制套接字和共享内存与内核会话交互。
+6. **先原生 ARM64，再 x64/x86**；先控制台，再桌面；每一阶段有真机可演示的退出标准。
+7. **Clean-room**：自研路线不复制 PocketNT/iDroid/Wine/ReactOS 代码；研究文档只记录事实并注明出处（ADR-0002）。
+8. **可测试的核心**：与 Android 无关的算法（PE 解析、桩解码、服务表、后来的地址空间/句柄表）放在可在 PC 上单元测试的 `windroid_core`；Android 专属部分做薄适配层。
+
+## 4. 系统总览
+
+```mermaid
+flowchart TB
+  subgraph APP["一个普通 Android App（UID = 应用沙箱）"]
+    UI["MainActivity / 设置 / 引导<br/>Kotlin"]
+    SVC["前台 Service<br/>下载与解包 · 会话保活 · 通知"]
+    HOST["libwindroid-host.so<br/>控制通道 · 帧缓冲桥 · 输入 · 安装器"]
+    subgraph SESSION["内核会话进程（--session）"]
+      SD["会话守护：对象命名空间 · 句柄/进程表<br/>共享内存 arena · ALPC 邮箱"]
+      ZYG["fork 服务器（类 zygote）<br/>安装 seccomp 之前 fork"]
+      subgraph WP["每个 Windows 进程 = 一个 Linux 进程"]
+        WK["wnkernel：trap 层 + 系统调用处理器<br/>PE 映像 · PEB/TEB · KUSER_SHARED_DATA"]
+        GUEST["原版 ntdll.dll + Windows 用户态二进制<br/>（由微软加载器自行初始化）"]
+      end
+      GPU["GPU 侧车：Vulkan 提交"]
+      AUD["音频侧车"]
+    end
+  end
+  UI --> HOST
+  SVC --> HOST
+  HOST -->|"socket + SCM_RIGHTS"| SD
+  SD --> ZYG
+  ZYG --> WP
+  WK -->|"共享内存帧缓冲 / 事件"| SD
+  SD --> GPU
+  SD --> AUD
+```
+
+**进程角色**
+
+| 角色 | 数量 | 说明 |
+| --- | --- | --- |
+| Android UI / 前台 Service | 1 个 App 进程 | 用户界面、权限、镜像管理、保活；不解析 Windows 数据 |
+| host | 1（App native 侧） | 控制套接字、共享内存帧缓冲、触摸/键盘/IME、生命周期握手 |
+| session 守护 | 1 | 命名对象、进程/线程表、跨进程句柄、共享对象内存；首次启动时准备 root 视图并拉起启动链 |
+| fork 服务器 | 1 | 在安装 seccomp **之前**启动，收到创建请求后 fork 出新 Windows 进程 |
+| Windows 进程 | N | 每个都包含 `wnkernel` 与 guest 地址空间；互相通过共享内存对象通信 |
+| GPU / 音频 / 安装器侧车 | 按需 | 无特权辅助进程；Vulkan、音频输出、镜像解包与校验 |
+
+> 初始实现可将 session 守护与 fork 服务器合并在同一进程中，等需要再拆（见 RFC 待办）。
+
+## 5. 核心机制
+
+### 5.1 服务号发现与绑定（已实现于 `windroid_core`）
+
+- ARM64 Windows 的用户态系统调用桩（`ntdll.dll` 的 `Nt*`/`Zw*`，`win32u.dll` 的 `NtUser*`/`NtGdi*`）入口第一条指令是 `svc #imm16`，低 16 位立即数就是服务号（SSN）。服务号**不在**寄存器里。
+- 启动时读取已加载/已解包的映像：解析 PE32+ 导出目录（跳过 forwarder），对每个已注册处理器的导出名，解码入口的 `SVC` 立即数，把 `SSN → (名字, 处理器)` 写入服务表。
+- 冲突即失败并记录：同一名字映射到不同 SSN、或同一 SSN 被两个不同名字占用，说明镜像与处理器注册表不匹配，宁可不绑定也不静默覆盖。
+- 处理器只按名字注册（如 `NtAllocateVirtualMemory`），因此适配新的 Windows build 不需要改处理器的数字编号。首批处理器清单见 [roadmap](roadmap.md)。
+- 当前代码：[include/windroid/pe_image.hpp](../include/windroid/pe_image.hpp)、[arm64.hpp](../include/windroid/arm64.hpp)、[syscall_table.hpp](../include/windroid/syscall_table.hpp)，测试在 [tests/](../tests/)。
+
+### 5.2 陷入、分派与返回
+
+1. 进程启动早期安装 seccomp-BPF 过滤器：仅允许 `wnkernel`/libc 自身代码段的 `svc` 走正常路径；来自 guest 映像地址范围的 `svc` 一律触发 `SIGSYS`（具体判定方式需在 M1 真机原型验证，见 RFC-0001）。
+2. 信号处理函数运行在专用备用栈（`sigaltstack`）上：从 `ucontext` 读取 guest 现场，构造 `SyscallCall`（寄存器参数 + 结果槽）。
+3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
+4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
+- 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
+
+### 5.3 进程创建
+
+- `NtCreateProcessEx` → `wnkernel` 通过控制套接字请求 fork 服务器。fork 服务器（未装 seccomp）`fork()` 出子进程，经 `SCM_RIGHTS` 传递继承的句柄 fd 与启动描述（`BootSpec`）。
+- 子进程安装 seccomp、映射 `ntdll` 与目标 PE、建立 PEB/TEB 与 `KUSER_SHARED_DATA`，进入 `LdrInitializeThunk`，之后一切加载行为由原版 `ntdll` 完成。
+- 父子关系、Windows PID/TID 与 Linux pid/tid 的映射、退出码上报集中在 session 的进程表；由宿主 `wait` 回收僵尸进程。
+
+### 5.4 线程、寄存器与同步
+
+- 一个 Windows 线程 = 宿主进程内的一个 pthread（或 clone 线程）。每线程拥有 TEB 与 Windows 栈；`x18` 在 guest 执行期间保持为 TEB 指针（Windows ARM64 ABI 的平台寄存器约定）。
+- 等待类服务（事件、互斥体、信号量、可等待计时器、线程/进程对象）由等待分发器实现：先检查对象状态与超时，未满足则阻塞宿主线程，由会话事件源唤醒；可警报（alertable）等待需要 APC 队列支持。
+- 跨进程同步对象的状态位于 session 共享内存，每个对象带等待队列；首个版本允许粗粒度锁，正确性优先。
+
+### 5.5 地址空间与内存
+
+- `AddressSpace` 维护 Region 表：`[基址, 长度)`、状态（`MEM_FREE`/`MEM_RESERVE`/`MEM_COMMIT`）、保护属性、类型（`MEM_IMAGE`/`MEM_MAPPED`/`MEM_PRIVATE`）。`NtAllocateVirtualMemory`/`NtFreeVirtualMemory`/`NtProtectVirtualMemory`/`NtQueryVirtualMemory` 全部在此模型上实现。
+- 后备存储：`MEM_PRIVATE` 用宿主匿名 `mmap`；`MEM_IMAGE`/`MEM_MAPPED` 用文件映射，多个进程映射同一 Windows 映像时共享清洁页。保护位翻译为宿主 `mprotect`；guard/no-access 页用 `PROT_NONE` 加故障处理。
+- **待定问题**：Linux 用户态拿不到 guest 缺页异常（除非用 `userfaultfd` 或 `SIGSEGV` 补页）。首个原型对提交内存采取“分配即映射、按需触碰为零页”的务实策略，并在 RFC 中评估 `userfaultfd`/`SIGSEGV` 补页的可行性与 Android 内核限制。
+- 不硬编码地址常量：用户态地址范围、`KUSER_SHARED_DATA` 位置、栈/堆布局都固定在首个目标 build 的单独适配层，并由构建期/启动期检查。
+
+### 5.6 对象与句柄
+
+- 对象类型：Event/Mutant/Semaphore/Timer/Thread/Process/File/Section/Key/Token/Port（ALPC）/Directory/SymbolicLink 等。每对象有引用计数、类型、名字（可空）、会话内唯一 ID；安全描述符首版为宽松/最小实现，后续再补访问检查。
+- 每进程维护句柄表 `句柄值 → 对象`；跨进程共享通过 session 共享对象表 + 每进程句柄项。关闭句柄、进程退出、最后一个引用释放时触发对象析构/等待唤醒。
+- 命名空间（`\BaseNamedObjects`、`\KnownDlls`、`\Device`、`\REGISTRY` 等）由 session 守护维护。
+
+### 5.7 启动链与加载器
+
+- 目标镜像目录作为 `C:\`（只读基础层 + 可写覆盖层）。启动链从 `smss.exe` 开始：`csrss`、`wininit`、`services`、`lsass`、用户会话（`userinit`/外壳）。每个阶段可独立开关，早期允许只启动到 `cmd.exe`。
+- `ntdll` 由 `wnkernel` 初始映射后，经 `LdrInitializeThunk` 让 Windows 自己的加载器完成 PEB→`LdrLoadDll`→入口点。任何“替 ntdll 做加载”的捷径都会偏离真实语义，只作为诊断手段。
+- 首个固定验证目标：**Windows 11 Arm 26H1（build 28020 系列）**。镜像来源为用户自行从微软获取的合法渠道；哈希与版本号记录在用户端，不入库。
+
+### 5.8 文件系统与注册表
+
+- 文件系统：`C:\` 基于解包镜像（覆盖层写时复制到 App 私有目录），`Z:\` 映射到用户选择的宿主目录（SAF/共享存储的桥接）；路径大小写不敏感；共享模式与锁表在会话内维护。
+- `NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtQueryDirectoryFile/NtQueryInformationFile/NtSetInformationFile/NtDeviceIoControlFile` 为首批文件服务；AFD（网络）、命名管道、mailslot 等设备另设类型处理器。
+- 注册表：解析离线 hive（`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT` 与用户 `NTUSER.DAT`），读取走内存索引；写入进追加日志/覆盖层，退出时合并，不直接破坏原 hive 文件。
+
+### 5.9 窗口、图形、输入
+
+- Win32k 等价层由用户态实现，逻辑上属于 session：窗口/消息/菜单/光标/剪贴板/GDI DC 与对象、DWM/DComp 合成、`dxgk` 设备接口。跨进程窗口对象放共享内存，消息通过等待对象传递。
+- 首批图形路径：微软 D3D 运行时 → 我们的 UMD（`d3d10warp`/`d3dum` 形态待定）→ GPU 侧车 Vulkan；无可用 GPU 时保留 WARP 软件渲染兜底。远端桌面/帧缓冲协议：Android ↔ host 通过共享内存传递帧缓冲、脏矩形与输入事件；触摸→鼠标、软键盘/IME、物理键盘、手柄。
+- 分辨率、DPI、刷新率由 App 启动参数与 Android 窗口状态驱动。
+
+### 5.10 用户态子系统（ALPC / RPC / COM）
+
+- 先打通启动链需要的最小 ALPC 路径（`NtAlpcCreatePort`/`NtAlpcConnectPort`/`NtAlpcSendWaitReceivePort`、端口命名对象、消息属性）；再逐步支撑 RPC4、COM、服务控制管理器（SCM）、WMI/WNF/事件日志。
+- 这些子系统优先让原版 Windows 二进制跑起来，不用自写替代品；只有被证明无法通过内核语义满足时才写最小用户态服务器。
+
+### 5.11 x64 / x86
+
+- Windows 11 Arm 的 Prism 在用户态翻译 x64/x86 指令，并提供第二套 ARM64 的 DLL 视图；内核需要为 Prism 的行为补齐它依赖的 NT 语义（异常分发、TEB/PEB 双视图、内存与栈布局等）。
+- 顺序：ARM64 原生可跑 → 观察 Prism 依赖 → 补齐。**不写自己的指令翻译器**，不承诺具体时间。
+
+## 6. Android 壳与平台约束
+
+- 一个普通 App（无 Root、无额外特权），native 库只提供 `arm64-v8a`；前台 Service + 常驻通知保活。
+- 平台风险（全部列入 M0 真机验证清单，不得凭文档想当然）：
+  - Android 12+ 的 PhantomProcessKiller/子进程限制可能回收 App fork 出的进程；部分机型需要用户在开发者选项调整或通过文档指引处理。
+  - W^X / SELinux：guest 代码需要可执行匿名映射而非直接执行 App 私有目录里的文件；镜像加载必须走 `mmap`/`memfd` 等合规路径。
+  - 16 KB 页大小设备：初始内核按 4 KB 设计时，App 需检测页大小并在不支持时明确拒绝（或后续适配）。
+  - 存储：镜像下载/解包需要约 14 GB 以上可用空间（6.4 GB 下载包 + 解包余量）；使用 App 专属目录/SAF，不请求全盘访问。
+  - 应用商店政策：本项目按开源侧载/社区构建分发，不声称可直接上架 Play。
+
+## 7. 安全模型与威胁模型
+
+- **WinDroid 不是安全沙箱**：Windows 程序运行在 App 的 Linux UID 下，可读写该 App 可访问的文件与网络；`wnkernel` 处理的是攻击面不可信的 guest 输入。不要在未评估来源的情况下运行陌生可执行文件。
+- 内核自身的约束：应用沙箱边界就是全部边界（不是 Root），不提供 Windows 安全模型中的完整令牌/ACL 强制，首版不做 HVCI/安全启动/驱动隔离。
+- Android 侧权限只在必要时申请（通知、网络、存储目录由用户选择）。
+- 漏洞报告见 [SECURITY.md](../SECURITY.md)。
+
+## 8. 性能与资源预算（初始目标，仅作设计约束）
+
+- 参考设备：8 GB RAM、ARM64、Android 12+、有 Vulkan 支持；首个真实测试机待定。
+- 共享映像清洁页在 Windows 进程间复用；每进程 `wnkernel` 只保留 trap 层、处理器注册表、句柄表与必要常驻结构。
+- 系统调用分派首版走信号路径，优先保证正确性；热路径优化（避免不必要信号、批处理帧）在可运行后基于测量再做。
+- 图形经 Vulkan 侧车；CPU 软件渲染作为兜底。
+
+## 9. 仓库目录与模块依赖（目标形态）
+
+```text
+WinDroid/
+├─ README.md / LICENSE / 社区文档
+├─ docs/                 架构、愿景、路线图、ADR、研究笔记、术语表
+├─ include/windroid/     可移植核心头文件（host 与 Android 共用）
+├─ src/                  windroid_core：PE/桩解码/系统调用表（后续：地址空间、对象、句柄表）
+├─ tests/                宿主单元测试（CTest；不依赖 Android）
+├─ app/                  Android 壳（Kotlin + JNI + 前台服务 + 引导下载）——待建
+├─ host/                 Android native：trap 层、seccomp、会话守护、fork 服务器——待建
+├─ system/               内核语义：对象、句柄、内存、等待、文件系统、注册表——待建
+├─ win32k/               窗口/消息/GDI/DWM/UMD——待建
+├─ media/               Android 帧缓冲/输入/音频侧车——待建
+└─ .github/              CI、模板、协作配置
+```
+
+依赖方向：`windroid_core` 只依赖 C++20 标准库（后续可引入小型第三方库，但须经 ADR）。Android/NDK 专属代码只能调用 core，不可反向依赖。
+
+## 10. 构建与测试策略
+
+- Host 单元测试：CMake ≥ 3.22 + C++20，GitHub Actions 在 Ubuntu（GCC、Clang）与 Windows（MSVC）上构建并运行 `ctest`（见 `.github/workflows/ci.yml`）。
+- Android 交叉编译：NDK r27+ 的 `arm64-v8a`；后续加 CI job 做编译检查，不在 CI 里跑真机。
+- 真机验证：每个里程碑都需要一台真实 ARM64 手机上的演示与录像/日志；Android 模拟器不能验证本项目的关键假设，不作为验收依据。
+- 测试风格：core 模块先写失败用例再实现；解析不可信输入必须有截断/畸形样本；所有退出标准必须可复现。
+
+## 11. 版本与兼容策略
+
+- 服务号：永不硬编码，启动时从当前镜像的 `ntdll`/`win32u` 解析绑定。
+- 未文档化结构布局：集中在按目标 build 标识的适配层，启动时做魔数/版本探测；不支持的 build 给出明确提示而不是崩溃。
+- ADR 变更记录决策与理由；首次发布前 API 不承诺稳定，但兼容矩阵（build ↔ 已验证功能）必须保持更新。
+
+## 12. 未决问题（欢迎在 Discussions/RFC 中认领）
+
+- RFC-0001：seccomp 判定“guest `svc`”的可靠方式与信号路径细节（含 Android 各版本/SELinux 差异、`svc` 立即数读取、备选方案）。
+- RFC-0002：缺页与 guard page 语义（`userfaultfd`/`SIGSEGV` 补页 vs 预提交）在 Android 内核上的可行性与代价。
+- RFC-0003：fork 服务器与 session 守护的边界、共享内存布局与对象表锁协议。
+- RFC-0004：win32k/图形侧车的接口与 UMD 形态。
+- RFC-0005：Prism 对 NT 内核语义的最小需求清单。
+
+## 13. 相关文档
+
+- [愿景与定位](vision.md) · [路线图](roadmap.md) · [术语表](glossary.md)
+- ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 GPL-3.0](adr/0003-license-gpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md)
+- 研究笔记：[可行性调研](research/feasibility.md) · [PocketNT 分支合规指南（备选路线）](research/fork-pocketnt.md)

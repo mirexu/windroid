@@ -1,0 +1,53 @@
+name: Bug 报告
+description: 报告 WinDroid 核心测试、CI 或（未来）App 中的缺陷
+title: "bug: "
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认不是安全问题（安全问题请走 Security → Report a vulnerability）。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 简述现象与期望结果
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: 核心/CI：OS、编译器与版本、commit。真机：设备型号、Android 版本、内核、页大小、ABI。
+      placeholder: |
+        OS / 编译器：
+        commit / CI run：
+        （如涉及真机）设备 / Android / 内核 / 页大小：
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 粘贴 ctest 输出、崩溃日志或截图/录屏链接（请移除敏感信息）
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查
+      options:
+        - label: 我已搜索现有 Issues，未找到重复项
+          required: true
+        - label: 这不涉及未公开的安全漏洞
+          required: true

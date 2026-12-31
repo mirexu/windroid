@@ -1,0 +1,46 @@
+name: 功能 / 改进建议
+description: 提议一项功能、文档改进或流程变更
+title: "feat: "
+labels: ["enhancement", "needs triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 这个建议对应什么需求或痛点？与路线图/架构文档的哪部分相关？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 描述你希望的行为、接口或文档改动
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的替代方案（可选）
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: 领域
+      options:
+        - core（PE / ARM64 / 系统调用表）
+        - 架构 / 文档 / RFC
+        - 内核语义（内存 / 对象 / 进程 / 文件 / 注册表）
+        - Android 壳 / native trap 层
+        - 图形 / 音频 / 输入
+        - CI / 构建 / 测试
+        - 社区 / 治理
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查
+      options:
+        - label: 我已确认这不是重复建议，且不要求复制上游受限源码
+          required: true

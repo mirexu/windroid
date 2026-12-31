@@ -1,0 +1,50 @@
+name: 路线图任务 / 研究课题
+description: 认领或提出一项具体任务、调研、真机验证或文档工作
+title: "task: "
+labels: ["help wanted", "needs triage"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标与交付物
+      description: 完成后应产出哪些可检查的结果（代码/测试/文档/报告/录屏）？
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 背景与参考资料
+      description: 对应路线图哪项/哪个 RFC？列出相关文档或公开资料链接（不要粘贴受限源码）
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 领域
+      options:
+        - core（PE / ARM64 / 系统调用表）
+        - 架构 / 文档 / RFC
+        - 内核语义
+        - Android 壳 / native trap 层
+        - 图形 / 音频 / 输入
+        - CI / 构建 / 测试
+        - 真机验证 / 兼容性调研
+        - 社区 / 治理
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查
+      options:
+        - label: 我理解本项目为 clean-room 实现，不会复制 PocketNT/iDroid/Wine/ReactOS 等项目的源码
+          required: true

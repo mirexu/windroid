@@ -1,0 +1,94 @@
+# 路线图（Roadmap）
+
+> 文档不承诺日历日期；每个里程碑用**可复现的退出标准**定义“完成”。
+> 当前阶段：**M0 进行中**——仓库已建立，架构与 ADR 已落地，核心模块第一批代码（PE 导出表、ARM64 SVC 服务桩解码、系统调用表）带单元测试。
+> 状态标记：`[x]` 已完成 · `[~]` 进行中 · `[ ]` 未开始 · `?` 待真机验证。
+
+## M0 · 架构与基石（当前）
+
+目标：把“可协作的工程骨架”和“可验证的基础假设”立起来。
+
+- [x] 可行性调研、iDroid/PocketNT 案例研究与路线比较（见 [docs/research/](research/)）
+- [x] 架构文档、5 个 ADR、社区协作规范与模板
+- [x] GitHub 仓库、CI（Ubuntu GCC/Clang + Windows MSVC）、议题与里程碑
+- [x] 核心模块：PE32+ 导出表解析（ARM64）、SVC 服务桩解码、按名字注册/按 SSN 绑定的系统调用表 + 单元测试
+- [ ] 真实手机兼容性矩阵（Android 版本、内核、页大小、SELinux/W^X、PhantomProcessKiller 行为）
+- [ ] 在 **真实 Windows Arm 镜像** 上验证 `ntdll.dll`/`win32u.dll` 服务桩格式与本文档描述一致（扩大样本到多个 build）
+- [ ] Android NDK `arm64-v8a` 交叉编译 job：先编译 core 与最小 native 库，再逐步纳入 host/system
+- [ ] 用最小 Android 工程跑通“前台 Service 拉起 native 进程 + 共享内存回显”的空壳演示
+
+**退出标准**：新贡献者按 README/CONTRIBUTING 能在本机跑通全部测试；CI 绿；真机空壳演示有录屏/日志；架构文档通过至少一轮外部评审。
+
+## M1 · 最小用户态内核（真机从 0 到 1）
+
+目标：在真实 ARM64 手机上演示“guest 执行 `svc` → 用户态内核应答”。
+
+- [ ] seccomp 规则原型：guest `svc` 触发 `SIGSYS`，`wnkernel` 自身 `svc` 正常放行（RFC-0001）
+- [ ] 寄存器现场（TrapFrame）保存/恢复、备用信号栈、`SyscallCall` 装配
+- [ ] `SvcTrap`：从指令字取服务号 → `SyscallTable::resolve` → 调用处理器 → 写回 `x0`
+- [ ] 首批处理器：`NtTerminateProcess`、`NtAllocateVirtualMemory`、`NtFreeVirtualMemory`、`NtProtectVirtualMemory`、`NtQueryVirtualMemory`、`NtQuerySystemInformation`（按 M1 需要最小实现）
+- [ ] 地址空间最小模型（`AddressSpace` region 表 + 单元测试）
+- [ ] 最小自定义 ARM64 PE（hello-world）在真机由 `wnkernel` 映射并执行，打印字符串后正常退出
+- [ ] 运行日志与崩溃转储最小方案（guest PC/LR/SP、SSN、模块）
+
+**退出标准**：一台真实 ARM64 手机上，可重复演示 hello-world PE 经 `svc` 得到内核应答并正常退出；日志可定位每条未实现服务号；全部 core 单测在 CI 通过。
+
+## M2 · 加载器与基本 NT 调用
+
+目标：让**原版微软 `ntdll` + `cmd.exe`** 跑起来。
+
+- [ ] 映射原版 `ntdll.dll` 与 `cmd.exe`，构造 PEB/TEB/`KUSER_SHARED_DATA`（按固定目标 build）
+- [ ] 进入 `LdrInitializeThunk`，让微软加载器完成 DLL 解析与初始化
+- [ ] 文件服务首批：`NtCreateFile`/`NtOpenFile`/`NtReadFile`/`NtWriteFile`/`NtQueryInformationFile`/`NtQueryDirectoryFile`
+- [ ] 等待与同步：`NtCreateEvent`/`NtSetEvent`/`NtWaitForSingleObject`、`NtCreateMutant`、`NtCreateSemaphore`
+- [ ] 进程/线程：`NtCreateThreadEx`、`NtCreateProcessEx`（fork 服务器最小版）、`NtTerminateProcess`、线程退出
+- [ ] 区段与映射：`NtCreateSection`/`NtMapViewOfSection`/`NtUnmapViewOfSection`
+- [ ] 控制台/CSR 最小路径，使 `cmd.exe` 输出可见（经调试通道或 Android 视图）
+
+**退出标准**：原版 `cmd.exe` 在真实手机上启动，执行 `ver`、`dir C:\`，正常退出；`ntdll` 初始化不报未处理异常。
+
+## M3 · 文件系统、注册表与多进程
+
+- [ ] `C:\` 镜像只读层 + 可写覆盖层；`Z:\` 宿主目录映射；大小写不敏感与共享锁
+- [ ] 离线 hive 注册表读取；写日志/覆盖层（不破坏原文件）；`regedit` 可打开并读键值
+- [ ] 对象命名空间、跨进程句柄、session 共享对象表；多进程控制台程序
+- [ ] 系统信息服务（`NtQuerySystemInformation`/`Process`/`Thread` 的各项）按需补齐
+- [ ] 子进程环境、当前目录、标准句柄继承
+
+**退出标准**：同时启动多个控制台程序并互相通过命名对象/管道通信；注册表编辑器可读；重启后覆盖层恢复。
+
+## M4 · 用户态启动链与 ALPC
+
+- [ ] 最小 ALPC（端口、连接、消息、属性）与命名端口对象
+- [ ] 启动 `smss`/`csrss`/`wininit`/`services`/`lsass` 的最小路径
+- [ ] RPC4/COM 底座的最小可用路径（按服务控制管理器需要）
+- [ ] WNF、事件日志、电源、时区等基础查询逐项补齐
+
+**退出标准**：`services`/SCM 能启动，`sc query` 有输出；至少一个依赖 ALPC/RPC 的 Windows 系统组件稳定运行。
+
+## M5 · 图形、桌面与输入
+
+- [ ] Win32k 等价层：窗口/消息/菜单/输入/剪贴板；GDI DC/绘制/字体
+- [ ] DWM/DComp 合成最小路径；Android 帧缓冲共享内存 + 脏矩形；触摸/键盘/IME/手柄
+- [ ] dxgk ↔ UMD ↔ GPU 侧车（Vulkan）；WARP 软件渲染兜底
+- [ ] 桌面外壳（优先 Windows 自带 Explorer/或经评估的最小替代）与常用对话框
+- [ ] 音频输出侧车最小版
+
+**退出标准**：真实手机上显示桌面；记事本可新建、输入（含中文 IME）、保存；画笔/资源管理器可打开；旋转/分辨率变化不崩溃。
+
+## M6 · 实用兼容性与发布
+
+- [ ] x64/x86 经 Prism：识别其 NT 语义依赖并补齐（RFC-0005）
+- [ ] .NET、MSI、常见压缩/办公/浏览器类程序按清单逐项验证（清单由社区维护）
+- [ ] 网络（AFD）、剪贴板、多窗口、打印等
+- [ ] 性能与内存优化；日志/崩溃上报（本地、明示同意）
+- [ ] 合规发布：APK 签名、隐私说明、已知不支持清单、许可证与来源说明
+
+**退出标准**：公开的“已验证程序清单”中全部可复现；有可安装的发布 APK 与完整用户文档；安全提示与已知限制显式声明。
+
+## 横向工作流（贯穿所有阶段）
+
+- **文档**：每个 RFC 定稿后更新架构/ADR；兼容矩阵按 build 维护。
+- **测试**：core 先测后用；设备相关功能必须有真机日志/录屏作为验收证据。
+- **社区**：每完成一个里程碑整理一批 `good first issue`；每月（或每个版本）公开 changelog。
+- **安全**：SECURITY.md 与威胁模型同步更新；不引入会静默提升权限/绕过沙箱的设计。

@@ -1,0 +1,47 @@
+# Build outputs
+/build/
+/build-*/
+/out/
+*.obj
+*.o
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.so
+*.dll
+*.apk
+*.aab
+
+# IDE / local
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+compile_commands.json
+local.properties
+
+# Android / Gradle (future)
+.gradle/
+.cxx/
+.externalNativeBuild/
+captures/
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+
+# Research scratch / secrets (never commit tokens or Windows images)
+*.token
+.env
+.env.*
+*.iso
+*.esd
+*.wim
+*.vhd
+*.vhdx
+*.vmdk
