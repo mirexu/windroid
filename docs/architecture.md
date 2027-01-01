@@ -221,5 +221,5 @@ WinDroid/
 ## 13. 相关文档
 
 - [愿景与定位](vision.md) · [路线图](roadmap.md) · [术语表](glossary.md)
-- ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 GPL-3.0](adr/0003-license-gpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md)
+- ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 AGPL-3.0](adr/0003-license-agpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md)
 - 研究笔记：[内存模型与地址空间](research/memory-model.md)

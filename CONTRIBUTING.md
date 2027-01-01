@@ -32,7 +32,7 @@ WinDroid 是从零独立实现（[ADR-0002](docs/adr/0002-clean-room-from-scratc
 Signed-off-by: Your Name <your@email>
 ```
 
-这表示你确认有权按 GPL-3.0 提交该贡献。忘记时可用 `git commit --amend -s` 或 rebase 补上。
+这表示你确认有权按 AGPL-3.0 提交该贡献。忘记时可用 `git commit --amend -s` 或 rebase 补上。
 
 ## 开发环境与构建
 

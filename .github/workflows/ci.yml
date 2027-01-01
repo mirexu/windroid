@@ -75,11 +75,14 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
 
-      - name: Build wnprobe and wnkernel
-        run: cmake --build build-linux-arm64 --target wnprobe wnkernel --parallel
+      - name: Build wnprobe, wnkernel and wnpe
+        run: cmake --build build-linux-arm64 --target wnprobe wnkernel wnpe --parallel
 
       - name: Run wnprobe
         run: ./build-linux-arm64/host/wnprobe
 
       - name: Run wnkernel
         run: ./build-linux-arm64/host/wnkernel
+
+      - name: Run wnpe
+        run: ./build-linux-arm64/host/wnpe

@@ -1,4 +1,4 @@
-# WinDroid native host prototypes: wnprobe and wnkernel (Linux arm64 /
+# WinDroid native host prototypes: wnprobe, wnkernel and wnpe (Linux arm64 /
 # Android arm64-v8a).
 #
 # The root CMakeLists.txt adds this directory on every platform. Both programs
@@ -8,6 +8,10 @@
 #   * wnkernel - runs the real in-process NtKernel through that same path:
 #                raw `svc #imm` -> seccomp RET_TRAP -> SIGSYS -> SvcTrap ->
 #                bound PE-derived handler -> resume at svc + 4.
+#   * wnpe     - loads a self-made ARM64 Windows PE32+ executable, resolves its
+#                IAT against a synthetic ntdll.dll and enters the PE entry
+#                point; the guest's imported-service calls take the same
+#                seccomp/SIGSYS/NtKernel path end to end.
 # They are therefore built only when the target is AArch64 Linux or Android
 # arm64-v8a; everywhere else configuration succeeds, the targets are skipped
 # with a status message, and Windows MSVC / x86_64 host builds stay green.
@@ -72,3 +76,24 @@ target_include_directories(wnkernel PRIVATE
 target_compile_features(wnkernel PRIVATE cxx_std_20)
 target_compile_options(wnkernel PRIVATE -Wall -Wextra -Wpedantic -fPIE)
 target_link_options(wnkernel PRIVATE -pie "-Wl,-z,max-page-size=16384")
+
+add_executable(wnpe
+    src/wnpe.cpp
+    src/seccomp_filter.cpp
+    src/ucontext_bridge.cpp
+)
+
+# Links the portable core plus the PE loader (PeExecutable): NtKernel, PE image
+# reader, IAT resolution and the synthetic hello.exe / ntdll.dll fixtures.
+target_link_libraries(wnpe PRIVATE windroid_core)
+
+# tests/ provides the header-only tests/pe_fixture.hpp and
+# tests/hello_pe_fixture.hpp (synthetic ntdll.dll and the self-made ARM64 PE).
+target_include_directories(wnpe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests
+)
+
+target_compile_features(wnpe PRIVATE cxx_std_20)
+target_compile_options(wnpe PRIVATE -Wall -Wextra -Wpedantic -fPIE)
+target_link_options(wnpe PRIVATE -pie "-Wl,-z,max-page-size=16384")

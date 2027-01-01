@@ -1,7 +1,7 @@
 # 路线图（Roadmap）
 
 > 文档不承诺日历日期；每个里程碑用**可复现的退出标准**定义“完成”。
-> 当前阶段：**M0/M1 进行中，M2 核心服务已在宿主侧落地并进入真机探针**——仓库已建立，架构与 ADR 已落地，`windroid_core` 已包含 PE 导出表、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 与对象/句柄、等待同步、区段、文件等服务族（26 个按名字注册的内置处理器，110 个宿主单元测试，Linux GCC/Clang 与 Windows MSVC CI 通过）；`host/wnprobe` 与 `host/wnkernel` 已在 Linux arm64 CI 运行。**Android 探针 APK v0.2.0**（`dev.windroid.app`）在普通 App 进程内完成 seccomp/SIGSYS → `SvcTrap` → 用户态处理器链路（14 项检查），并由 `wnkernel` 经同一条链路驱动真实 `NtKernel` 完成 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose`（20 项检查），HONOR BKQ-AN00（Android 17 / API 37）app 域合计 **34/34 通过**（证据见 [evidence](evidence/)；16 KiB 页对齐）。完整 Android 运行时壳、会话守护与真实 Windows PE 加载/执行仍未完成。
+> 当前阶段：**M0/M1 进行中，M2 核心服务已在宿主侧落地并进入真机探针，最小 ARM64 PE32+ 加载与执行已在真机跑通**——仓库已建立，架构与 ADR 已落地，`windroid_core` 已包含 PE32+ 导出表/导入表解析、PE 镜像布局与导入解析（`PeExecutable`）、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 与对象/句柄、等待同步、区段、文件等服务族（26 个按名字注册的内置处理器，**116 个宿主单元测试**，Linux GCC/Clang 与 Windows MSVC CI 通过）；`host/wnprobe`、`host/wnkernel` 与 `host/wnpe` 已在 Linux arm64 CI 运行。**Android 探针 APK v0.3.0**（`dev.windroid.app`）在普通 App 进程内完成 seccomp/SIGSYS → `SvcTrap` → 用户态处理器链路（`wnprobe` 14 项），由 `wnkernel` 经同一条链路驱动真实 `NtKernel` 完成 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose`（20 项），并由 `wnpe` 加载、映射、修复 IAT 后**真实进入自制 ARM64 PE32+ `hello.exe`**，guest 内的导入调用经 4 次 `svc`（0x69/0x6D/0x6B/0x6C）驱动同一套 `NtKernel` 打开并写入 `C:\windroid-hello.txt`、请求终止（13 项）；HONOR BKQ-AN00（Android 17 / API 37）app 域合计 **47/47 通过**（证据见 [evidence](evidence/)；16 KiB 页对齐）。完整 Android 运行时壳、会话守护与**真实 Windows 二进制/原版 `ntdll.dll`** 的运行仍未完成（当前 guest 是项目自制的最小 PE，导入合成 `ntdll.dll` 导出桩）。
 > 状态标记：`[x]` 已完成 · `[~]` 进行中 · `[ ]` 未开始 · `?` 待真机验证。
 
 ## M0 · 架构与基石（当前）
@@ -23,25 +23,27 @@
 
 目标：在真实 ARM64 手机上演示“guest 执行 `svc` → 用户态内核应答”。
 
-> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 内置的 26 个处理器以及 110 个宿主单元测试；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。宿主探针 `host/wnprobe`（raw `svc` + seccomp `SECCOMP_RET_TRAP` + `SIGSYS` 处理器 + `ucontext` ↔ `TrapFrame` 映射）与 `host/wnkernel`（驱动真实 `NtKernel` 的虚拟内存、同步、区段、文件与 `NtClose` 处理器）均在 `ubuntu-24.04-arm` CI 原生运行通过，并被封装进 **Android 探针 APK v0.2.0**（`dev.windroid.app`）。2027-01-01 在 HONOR BKQ-AN00（Android 17 / API 37）的普通 App 进程内 **34/34** 通过：备用信号栈、`SIGSYS` 派发、寄存器写回与 PC 前进均已真机验证，且 `wnkernel` 通过真实 SIGSYS 帧的 `x0..x7`/`sp` 取参，完成了 13 个 NT 服务的 PE 导出绑定与 21 次 guest `svc` 的陷阱-分派-恢复；App 域继承的 zygote seccomp 策略会 trap Linux syscall 18，探针以 `--app-domain` 跳过父进程该隔离调用。**尚未完成**：真实 guest/wkernel 的完整 seccomp 规则、真实后端存储与真实 Windows PE 执行。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)，真机证据见 [evidence](evidence/)。
+> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 内置的 26 个处理器、PE32+ 加载器 `PeExecutable` 以及 **116 个宿主单元测试**；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。宿主探针 `host/wnprobe`（raw `svc` + seccomp `SECCOMP_RET_TRAP` + `SIGSYS` 处理器 + `ucontext` ↔ `TrapFrame` 映射）、`host/wnkernel`（驱动真实 `NtKernel` 的虚拟内存、同步、区段、文件与 `NtClose` 处理器）与 `host/wnpe`（加载并进入自制 ARM64 PE32+ `hello.exe`，修复 IAT，由 guest 内导入调用驱动 `NtKernel`）均在 `ubuntu-24.04-arm` CI 原生运行，并被封装进 **Android 探针 APK v0.3.0**（`dev.windroid.app`）。2027-01-01 在 HONOR BKQ-AN00（Android 17 / API 37）的普通 App 进程内 **47/47** 通过（14 项链路 + 20 项内核 + 13 项 PE 执行）：备用信号栈、`SIGSYS` 派发、寄存器写回与 PC 前进均已真机验证；`wnkernel` 通过真实 SIGSYS 帧的 `x0..x7`/`sp` 取参，完成了 13 个 NT 服务的 PE 导出绑定与 21 次 guest `svc` 的陷阱-分派-恢复；`wnpe` 真实进入了 `hello.exe` 入口 `0x140001000`，4 次 guest `svc` 由 `NtKernel` 全部成功应答，guest 写出的 `C:\windroid-hello.txt` 内容为 33 字节消息；App 域继承的 zygote seccomp 策略会 trap Linux syscall 18，探针以 `--app-domain` 跳过父进程该隔离调用。**尚未完成**：真实 guest/wkernel 的完整 seccomp 规则、真实后端存储、真实 Windows 二进制（原版 `ntdll.dll`/`cmd.exe`/系统进程）与完整加载器的执行。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)，真机证据见 [evidence](evidence/)。
 
 - [~] seccomp 规则原型：guest `svc` 触发 `SIGSYS`，`wnkernel` 自身 `svc` 正常放行（RFC-0001）：`wnprobe` 与 `wnkernel` 已在 Linux arm64 CI 与 HONOR 真机 App 域验证 guest `svc` → `SIGSYS` 与自身 raw `getpid` 放行；`wnkernel` 自行安装只 TRAP Linux syscall 18 的进程内过滤器，21 次 guest `svc` 全部经其 SIGSYS 处理器分派恢复；App 域继承的 zygote 策略对 x8=18 返回 TRAP，完整 guest/内核放行规则待定
 - [~] 寄存器现场保存/恢复：可移植 `TrapFrame` 结构已实现；备用信号栈、`SIGSYS` 处理与 `ucontext_t` 映射已在 `wnprobe` 与 `wnkernel` 真机 App 域验证；`wnkernel` 已从真实 SIGSYS 帧构造 `SyscallCall`（`x0..x7` 为参数，`sp` 承载文件/区段的扩展参数），面向任意 Windows 线程的通用装配仍待 Android 运行时实现
 - [x] `SvcTrap`：从指令字取服务号 → `SyscallTable::resolve` → 调用处理器 → 写回 `x0`（宿主单测与真机探针覆盖）
-- [x] **Android 探针 APK v0.2.0**：`dev.windroid.app`（debug 签名，minSdk 29 / targetSdk 34，arm64-v8a，两个原生探针均 16 KiB ELF/zip 对齐），由 `android/build_apk.sh` 免 Gradle 构建，GitHub Actions `Android APK` 上传 `windroid-probe-apk` 产物；启动即在应用进程内依次运行 `wnprobe`（链路，14 项）与 `wnkernel`（真实 `NtKernel`，20 项），真机 34/34 通过（[evidence](evidence/)）
+- [x] **Android 探针 APK v0.3.0**：`dev.windroid.app`（debug 签名，minSdk 29 / targetSdk 34，arm64-v8a，三个原生探针均 16 KiB ELF/zip 对齐），由 `android/build_apk.sh` 免 Gradle 构建，GitHub Actions `Android APK` 上传 `windroid-probe-apk` 产物；启动即在应用进程内依次运行 `wnprobe`（链路，14 项）、`wnkernel`（真实 `NtKernel`，20 项）与 `wnpe`（PE 加载与执行，13 项），真机 47/47 通过（[evidence](evidence/)）
 - [x] 首批处理器：`NtTerminateProcess`、`NtAllocateVirtualMemory`、`NtFreeVirtualMemory`、`NtProtectVirtualMemory`、`NtQueryVirtualMemory`、`NtQuerySystemInformation`（M1 最小实现：宿主单测通过，guest 指针访问尚未故障安全、内存尚无真实后备，详见研究笔记）
 - [x] 地址空间最小模型（`AddressSpace` region 表 + 单元测试）
-- [ ] 最小自定义 ARM64 PE（hello-world）在真机由 `wnkernel` 映射并执行，打印字符串后正常退出
+- [x] PE32+ 加载器（`src/pe_loader.cpp`，`PeExecutable`）：DOS/COFF/可选头/节表/导入表解析、`layout`/`layout_section` 节与 RVA 布局（零填充、越界/畸形输入拒绝）、`resolve_imports`（按名字/序号解析、IAT 写入、缺失导出报告）与单元测试；自制 guest `tools/guest-hello/hello.exe`（GNU as + ld.lld，2048 字节，4 个 `ntdll.dll` 导入）及其内嵌 fixture
+- [x] 真机最小 ARM64 PE 执行：`host/wnpe`（v0.3.0）在 HONOR BKQ-AN00 App 进程内解析并映射 `hello.exe`（RX `MEM_IMAGE`）、按名字绑定合成 `ntdll.dll` 的 4 个导出（0x69/0x6B/0x6C/0x6D）、修复 4 个 IAT 槽、登记 `AddressSpace`、进入入口 `0x140001000`；guest 内 4 次导入调用经 seccomp/SIGSYS 驱动 `NtKernel` 打开并写入 `C:\windroid-hello.txt`（33 字节消息）后正常终止，真机 13/13 通过（[evidence](evidence/)）
+- [~] 最小自定义 ARM64 PE（hello-world）在真机由 `wnpe` 加载、映射并执行，经 `svc` 得到内核应答并正常退出：已完成（写入 `C:\windroid-hello.txt` 后经 `NtTerminateProcess` 退出码 0）；**打印字符串到宿主控制台/日志**的变体仍待做（当前输出到内核内存文件后端）
 - [ ] 运行日志与崩溃转储最小方案（guest PC/LR/SP、SSN、模块）
 
-**退出标准**：一台真实 ARM64 手机上，可重复演示 hello-world PE 经 `svc` 得到内核应答并正常退出；日志可定位每条未实现服务号；全部 core 单测在 CI 通过。
+**退出标准**：一台真实 ARM64 手机上，可重复演示 hello-world PE 经 `svc` 得到内核应答并正常退出；日志可定位每条未实现服务号；全部 core 单测在 CI 通过。→ **主体已达成**（2027-01-01，HONOR BKQ-AN00，自制 `hello.exe` 经 4 次 `svc` 驱动 `NtKernel` 写出 33 字节文件并以退出码 0 终止，`wnpe` 13/13；116 项 core 单测 CI 通过）；剩余：宿主控制台打印变体、真实 Windows 镜像验证。
 
 ## M2 · 加载器与基本 NT 调用
 
 目标：让**原版微软 `ntdll` + `cmd.exe`** 跑起来。
 
-- 宿主侧进度（M2）：对象/句柄管理器、等待与同步服务、区段与视图映射、文件服务（内存后端 + 宿主目录后端）已实现并通过 110 个宿主单元测试；`NtKernel` 通过 `NtClose` 统一关闭三个服务族的句柄，文件扩展参数（CreateOptions/Ea）经 guest 栈读取。真机 `wnkernel` 探针已把这些路径接到真实 SIGSYS 帧上：按名字绑定合成 PE 导出桩的 13 个服务、26 个内置处理器就位，虚拟内存保留/提交/查询/保护/释放、事件创建/置位/等待、页文件区段、C 盘内存文件创建/读取与统一 `NtClose` 全部通过。它们还不是完整的 Windows 兼容层，离 `cmd.exe` 可运行仍有下述工作。
-- [ ] 映射原版 `ntdll.dll` 与 `cmd.exe`，构造 PEB/TEB/`KUSER_SHARED_DATA`（按固定目标 build）
+- 宿主侧进度（M2）：对象/句柄管理器、等待与同步服务、区段与视图映射、文件服务（内存后端 + 宿主目录后端）已实现并通过 116 个宿主单元测试；`NtKernel` 通过 `NtClose` 统一关闭三个服务族的句柄，文件扩展参数（CreateOptions/Ea）经 guest 栈读取。真机 `wnkernel` 探针已把这些路径接到真实 SIGSYS 帧上：按名字绑定合成 PE 导出桩的 13 个服务、26 个内置处理器就位，虚拟内存保留/提交/查询/保护/释放、事件创建/置位/等待、页文件区段、C 盘内存文件创建/读取与统一 `NtClose` 全部通过。`wnpe` 进一步让自制 ARM64 PE32+ `hello.exe` 真正运行起来：PE 解析/布局/映射/IAT 修复全部在真机完成，guest 内 `NtCreateFile`→`NtWriteFile`→`NtClose`→`NtTerminateProcess` 全部经 SIGSYS 到达 `NtKernel`。它们还不是完整的 Windows 兼容层，离 `cmd.exe` 可运行仍有下述工作。
+- [ ] 映射原版 `ntdll.dll` 与 `cmd.exe`，构造 PEB/TEB/`KUSER_SHARED_DATA`（按固定目标 build）；用户已提供 Windows 11 Arm64 简体中文 ISO（`tools/win11-arm-iso/`，不入库）用于提取原版系统二进制
 - [ ] 进入 `LdrInitializeThunk`，让微软加载器完成 DLL 解析与初始化
 - [x] 文件服务首批（宿主核心已实现）：`NtCreateFile`/`NtOpenFile`/`NtReadFile`/`NtWriteFile`/`NtQueryInformationFile`/`NtQueryDirectoryFile` + `NtClose`
 - [x] 等待与同步（宿主核心已实现）：`NtCreateEvent`/`NtSetEvent`/`NtResetEvent`/`NtPulseEvent`/`NtWaitForSingleObject`、`NtCreateMutant`/`NtReleaseMutant`、`NtCreateSemaphore`/`NtReleaseSemaphore`

@@ -17,18 +17,23 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs two packaged native probe executables as child processes of the app and
+ * Runs three packaged native probe executables as child processes of the app and
  * captures their stdout:
  *
- *   stage 1/2  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
+ *   stage 1/3  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
  *                          ucontext -> TrapFrame (the bare trap path).
- *   stage 2/2  wnkernel  - the real in-process NtKernel driven through that same
+ *   stage 2/3  wnkernel  - the real in-process NtKernel driven through that same
  *                          path: PE-derived NT service numbers, virtual memory,
  *                          manual-reset events, sections, files and NtClose.
+ *   stage 3/3  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
+ *                          its IAT against synthetic ntdll.dll and enters the
+ *                          PE entry point; the guest's own imported-service
+ *                          calls reach NtKernel through the SIGSYS path.
  *
  * The executables are stored in the APK's native library directory as
- * libwnprobe_exec.so and libwnkernel_exec.so so that Android extracts them as
- * executable files (app data directories are W^X-protected since Android 10).
+ * libwnprobe_exec.so, libwnkernel_exec.so and libwnpe_exec.so so that Android
+ * extracts them as executable files (app data directories are W^X-protected
+ * since Android 10).
  */
 final class ProbeRunner {
     static final String TAG = "WinDroidProbe";
@@ -39,11 +44,13 @@ final class ProbeRunner {
     private static final String[] EXECUTABLES = {
             "libwnprobe_exec.so",
             "libwnkernel_exec.so",
+            "libwnpe_exec.so",
     };
 
     private static final String[] STAGE_TITLES = {
-            "stage 1/2: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
-            "stage 2/2: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+            "stage 1/3: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
+            "stage 2/3: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+            "stage 3/3: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
     };
 
     static final class Result {
@@ -122,7 +129,7 @@ final class ProbeRunner {
             if (!exe.isFile()) {
                 throw new IOException("probe executable not found: " + exe.getAbsolutePath());
             }
-            // --app-domain: both probes skip app-domain-unsafe parent-side raw
+            // --app-domain: all probes skip app-domain-unsafe parent-side raw
             // syscalls, because an app process inherits the zygote seccomp
             // filter. Inside the probe the SIGSYS handler is installed before
             // any trapped syscall is made.

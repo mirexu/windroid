@@ -1,0 +1,6 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtCreateFile
+    NtWriteFile
+    NtClose
+    NtTerminateProcess

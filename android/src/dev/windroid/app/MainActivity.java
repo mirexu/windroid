@@ -16,8 +16,8 @@ import android.widget.TextView;
 
 /**
  * WinDroid runtime probe: a minimal, dependency-free Android activity that
- * runs the packaged wnprobe and wnkernel executables inside the app and shows
- * the merged result. Both use the exact same user-mode path the future loader
+ * runs the packaged wnprobe, wnkernel and wnpe executables inside the app and shows
+ * the merged result. All use the exact same user-mode path the loader
  * will use: raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS -> ucontext ->
  * SvcTrap; wnkernel serves the real in-process NtKernel through it.
  */
@@ -91,8 +91,9 @@ public final class MainActivity extends Activity {
         root.addView(tagline, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 2));
 
         TextView intro = new TextView(this);
-        intro.setText("应用内依次运行两个原生探针：wnprobe 验证 ARM64 svc → seccomp → SIGSYS → 用户态处理器的完整链路；"
-                + "wnkernel 再通过同一条链路运行 WinDroid 的用户态 NT 内核 NtKernel，覆盖 PE 导出服务绑定、虚拟内存、事件、节、文件与 NtClose 的统一关闭。"
+        intro.setText("应用内依次运行三个原生阶段：wnprobe 验证 ARM64 svc → seccomp → SIGSYS → 用户态处理器的完整链路；"
+                + "wnkernel 再通过同一条链路运行 WinDroid 的用户态 NT 内核 NtKernel，覆盖 PE 导出服务绑定、虚拟内存、事件、节、文件与 NtClose 的统一关闭；"
+                + "wnpe 最后加载并进入一个自制的 ARM64 PE32+ 可执行文件，修复 IAT、映射可执行内存，由 PE 内部的导入调用驱动同一套 NtKernel 服务并写入文件。"
                 + "整个过程不需要 root。");
         intro.setTextColor(COLOR_INK);
         intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -104,7 +105,7 @@ public final class MainActivity extends Activity {
         device.setText("设备  " + Build.MANUFACTURER + " " + Build.MODEL + "\n"
                 + "系统  Android " + Build.VERSION.RELEASE + " · API " + Build.VERSION.SDK_INT + " · " + abi + "\n"
                 + "内核  " + System.getProperty("os.version", "unknown") + "\n"
-                + "应用  " + getPackageName() + " v0.2.0");
+                + "应用  " + getPackageName() + " v0.3.0");
         device.setTextColor(COLOR_MUTED);
         device.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         device.setLineSpacing(dp(3), 1f);
@@ -154,7 +155,7 @@ public final class MainActivity extends Activity {
         logView.setTextColor(COLOR_TERMINAL_TEXT);
         logView.setLineSpacing(dp(2), 1f);
         logView.setTextIsSelectable(true);
-        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n");
+        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n");
         scroll.addView(logView, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
@@ -172,8 +173,8 @@ public final class MainActivity extends Activity {
         runButton.setEnabled(false);
         statusView.setText("正在运行探针…");
         statusView.setTextColor(COLOR_WARN);
-        summaryView.setText("依次执行 wnprobe 与 wnkernel 的全部检查");
-        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n\n");
+        summaryView.setText("依次执行 wnprobe、wnkernel 与 wnpe 的全部检查");
+        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n\n");
         final android.content.Context appContext = getApplicationContext();
         Thread worker = new Thread(() -> {
             final ProbeRunner.Result result = ProbeRunner.run(appContext);
