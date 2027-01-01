@@ -390,7 +390,7 @@ host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用
 6. **`si_errno == 0` 依赖**：过滤器使用 `SECCOMP_RET_TRAP`（data=0），`force_sig_seccomp(..., reason=0, ...)` 把 `si_errno` 设为 `reason=0`（源码见 §4.3）。若未来改成带 data 的 `SECCOMP_RET_TRAP`，检查需同步调整。
 7. **`--target` 为 Android API 29 的 bionic 语义**（如 `SIGSTKSZ` 差异被静态 64 KiB 数组规避）；NDK 版本固定 r27.2。链接选项 `-Wl,-z,max-page-size=16384` 是 Android 15+ 16 KiB 页对齐的硬要求（HONOR Android 17 实测会弹兼容性警告）。
 8. **检查 14 的“负 errno”范围**按 Linux `MAX_ERRNO=4095` 设定（`[-4095, -1]`）。
-9. **`wnkernel` 的验证边界**：它证明真实 `NtKernel` 的 13 个服务能在普通 App 进程内经 SIGSYS 帧正确应答（HONOR Android 17 / API 37，`--app-domain`，20/20；Linux arm64 CI 待本次提交后的运行确认），但服务绑定用的是合成 PE，不是微软 `ntdll.dll`；`AddressSpace`、区段、文件均为内存记账模型，guest 指针直接读写、无故障安全的用户内存访问；`NtTerminateProcess` 只置位终止标志；尚无真实 PE 加载、PEB/TEB、线程创建、Win32 子系统或真实 Windows 程序运行。`wnkernel` 的检查项是探针自检（基于公开 NT 语义与项目自身约定），不能替代对 Windows 行为的兼容性验证。
+9. **`wnkernel` 的验证边界**：它证明真实 `NtKernel` 的 13 个服务能在普通 App 进程内经 SIGSYS 帧正确应答（HONOR Android 17 / API 37，`--app-domain`，20/20；Linux arm64 CI run `53077173778` 同样 `ALL PASS (20 checks)`，退出码 0），但服务绑定用的是合成 PE，不是微软 `ntdll.dll`；`AddressSpace`、区段、文件均为内存记账模型，guest 指针直接读写、无故障安全的用户内存访问；`NtTerminateProcess` 只置位终止标志；尚无真实 PE 加载、PEB/TEB、线程创建、Win32 子系统或真实 Windows 程序运行。`wnkernel` 的检查项是探针自检（基于公开 NT 语义与项目自身约定），不能替代对 Windows 行为的兼容性验证。
 10. **`wnkernel` 的扩展参数 ABI**：`NtCreateFile` 的 `CreateOptions`/`Ea` 由 `NtKernel` 的 `extended_argument_reader` 从 `frame.sp` 之后读取；这是 WinDroid 当前 trap ABI 的约定，与真实 Windows ARM64 `ntdll` 桩的调用约定（如 X8 是否传栈参数等）是否一致，需要在真实 `ntdll.dll` + 真实 guest 代码上复核。`wnkernel` 同一进程内安装过滤器后无法移除（seccomp 语义），探针只 TRAP Linux syscall 18，故其余 libc 调用不受影响；真实运行时需要独立进程隔离。
 
 ---
