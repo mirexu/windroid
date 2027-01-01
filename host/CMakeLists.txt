@@ -1,11 +1,16 @@
-# WinDroid native host prototypes: wnprobe (Linux arm64 / Android arm64-v8a).
+# WinDroid native host prototypes: wnprobe and wnkernel (Linux arm64 /
+# Android arm64-v8a).
 #
-# The root CMakeLists.txt adds this directory on every platform. wnprobe is an
-# AArch64 Linux program: it executes raw `svc` instructions and maps an arm64
-# signal ucontext onto windroid::TrapFrame. It is therefore built only when
-# the target is AArch64 Linux or Android arm64-v8a; everywhere else
-# configuration succeeds, the target is skipped with a status message, and
-# Windows MSVC / x86_64 host builds stay green.
+# The root CMakeLists.txt adds this directory on every platform. Both programs
+# are AArch64 Linux programs:
+#   * wnprobe  - executes raw `svc` instructions and maps an arm64 signal
+#                ucontext onto windroid::TrapFrame (the bare trap path).
+#   * wnkernel - runs the real in-process NtKernel through that same path:
+#                raw `svc #imm` -> seccomp RET_TRAP -> SIGSYS -> SvcTrap ->
+#                bound PE-derived handler -> resume at svc + 4.
+# They are therefore built only when the target is AArch64 Linux or Android
+# arm64-v8a; everywhere else configuration succeeds, the targets are skipped
+# with a status message, and Windows MSVC / x86_64 host builds stay green.
 
 if (ANDROID)
     if (NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
@@ -45,3 +50,25 @@ target_compile_options(wnprobe PRIVATE -Wall -Wextra -Wpedantic -fPIE)
 # devices with 16 KiB pages require (and checks even for packaged native libs
 # extracted from the APK).
 target_link_options(wnprobe PRIVATE -pie "-Wl,-z,max-page-size=16384")
+
+add_executable(wnkernel
+    src/wnkernel.cpp
+    src/seccomp_filter.cpp
+    src/ucontext_bridge.cpp
+)
+
+# Links the portable core: NtKernel (object manager, sync, sections, files),
+# AddressSpace, SyscallTable, SvcTrap, PE reader and the PE fixture's
+# synthetic ntdll.dll image.
+target_link_libraries(wnkernel PRIVATE windroid_core)
+
+# tests/ provides only the header-only tests/pe_fixture.hpp (synthetic PE32+
+# service image).
+target_include_directories(wnkernel PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests
+)
+
+target_compile_features(wnkernel PRIVATE cxx_std_20)
+target_compile_options(wnkernel PRIVATE -Wall -Wextra -Wpedantic -fPIE)
+target_link_options(wnkernel PRIVATE -pie "-Wl,-z,max-page-size=16384")

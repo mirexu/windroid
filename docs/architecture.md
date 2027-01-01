@@ -96,7 +96,7 @@ flowchart TB
 3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
 4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
 - 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
-- **当前实现进度（宿主可测试部分）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及 `NtKernel`（`include/windroid/nt_kernel.hpp`，按名字注册 26 个内置处理器：6 个内存/查询、10 个同步对象、4 个区段、6 个文件服务，并统一路由 `NtClose`）。宿主原型 `host/wnprobe` 已验证 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext` ↔ `TrapFrame` → `SvcTrap` 的路径（Linux arm64 原生运行由 CI 执行，Android 设备侧仍待接入）。**尚未实现**：Android App 内 seccomp 规则、备用信号栈、真实后备存储与在设备上运行 PE。
+- **当前实现进度**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及 `NtKernel`（`include/windroid/nt_kernel.hpp`，按名字注册 26 个内置处理器：6 个内存/查询、10 个同步对象、4 个区段、6 个文件服务，并统一路由 `NtClose`）。两个宿主探针已在 Linux arm64 CI 与 Android 真机 App 域验证：`host/wnprobe` 走通 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext` ↔ `TrapFrame` → `SvcTrap`；`host/wnkernel` 在当前进程自装只 TRAP Linux syscall 18 的 seccomp 过滤器与备用信号栈，经同一 SIGSYS 链路把真实 SIGSYS 帧（`x0..x7` 与 `sp`）交给 `NtKernel::dispatch`，完成 13 个 PE 导出服务的绑定与 21 次 guest `svc` 的陷阱、分派、恢复（HONOR BKQ-AN00 Android 17 / API 37，34/34 检查通过，详见 [evidence](evidence/) 与 [host/README.md](../host/README.md)）。**尚未实现**：面向真实 guest 的完整 seccomp 规则、真实后备存储、PEB/TEB 与在设备上运行真实 PE（`wnkernel` 目前绑定的是合成 PE 镜像）。
 
 ### 5.3 进程创建
 
@@ -123,7 +123,7 @@ flowchart TB
 - 对象类型：Event/Mutant/Semaphore/Timer/Thread/Process/File/Section/Key/Token/Port（ALPC）/Directory/SymbolicLink 等。每对象有引用计数、类型、名字（可空）、会话内唯一 ID；安全描述符首版为宽松/最小实现，后续再补访问检查。
 - 每进程维护句柄表 `句柄值 → 对象`；跨进程共享通过 session 共享对象表 + 每进程句柄项。关闭句柄、进程退出、最后一个引用释放时触发对象析构/等待唤醒。
 - 命名空间（`\BaseNamedObjects`、`\KnownDlls`、`\Device`、`\REGISTRY` 等）由 session 守护维护。
-- **当前实现进度（M2 宿主核心）**：`object_manager.hpp` 实现对象管理、句柄表（`0x4` 起步、单调递增不复用）与 10 个等待/同步处理器；`section_manager.hpp` 实现区段对象、句柄（`kSectionHandleBase`）、页文件/文件区段与视图映射/读写/查询；`file_system.hpp` 实现文件句柄（`0x40000000` 起步）、内存后端与宿主目录后端、创建/打开/读写/查询信息/枚举目录。`NtKernel` 在每次 dispatch 时激活这些服务族、把文件扩展参数读取器指向 guest `frame.sp`，再按句柄范围把 `NtClose` 路由到同步、区段或文件服务。句柄表、区段、文件对象均只存在于单个进程内，跨进程共享与 session 命名空间尚未实现；文件服务以单线程假设运行，尚不支持删除/重命名/SetInformationFile、异步 I/O、EA 与 oplock，详见各头文件注释与测试。
+- **当前实现进度（M2 宿主核心）**：`object_manager.hpp` 实现对象管理、句柄表（`0x4` 起步、单调递增不复用）与 10 个等待/同步处理器；`section_manager.hpp` 实现区段对象、句柄（`kSectionHandleBase`）、页文件/文件区段与视图映射/读写/查询；`file_system.hpp` 实现文件句柄（`0x40000000` 起步）、内存后端与宿主目录后端、创建/打开/读写/查询信息/枚举目录。`NtKernel` 在每次 dispatch 时激活这些服务族、把文件扩展参数读取器指向 guest `frame.sp`，再按句柄范围把 `NtClose` 路由到同步、区段或文件服务。2027-01-01 已在 HONOR BKQ-AN00（Android 17 / API 37）普通 App 进程内由 `wnkernel` 经真实 SIGSYS 帧验证对象、等待、区段、内存与文件等 13 个服务及统一关闭路径（20/20）；仍属内存记账/内存后端层面的验证。句柄表、区段、文件对象均只存在于单个进程内，跨进程共享与 session 命名空间尚未实现；文件服务以单线程假设运行，尚不支持删除/重命名/SetInformationFile、异步 I/O、EA 与 oplock，详见各头文件注释与测试。
 
 ### 5.7 启动链与加载器
 

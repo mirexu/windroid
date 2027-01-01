@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Build the WinDroid probe APK without Gradle: Android SDK tools + JDK only.
 #
-# Steps: NDK cross-build of `wnprobe` (arm64-v8a) -> javac -> d8 -> aapt2 ->
-# merge classes.dex and lib/arm64-v8a/libwnprobe_exec.so -> zipalign ->
-# apksigner (debug key). Works on Linux CI and in Git Bash on Windows.
+# Steps: NDK cross-build of `wnprobe` and `wnkernel` (arm64-v8a) -> javac ->
+# d8 -> aapt2 -> merge classes.dex and lib/arm64-v8a/lib{wnprobe,wnkernel}_exec.so
+# -> zipalign -> apksigner (debug key). Works on Linux CI and in Git Bash on
+# Windows.
 #
 # Environment overrides:
 #   ANDROID_HOME / ANDROID_SDK_ROOT  Android SDK root (auto-detected)
 #   ANDROID_NDK_HOME                 NDK root (default: $SDK/ndk/27.2.12479018)
 #   ANDROID_PLATFORM                 platform dir (default: android-35)
 #   BUILD_TOOLS_VERSION              build-tools version (default: 35.0.0)
-#   PYTHON_BIN                       Python 3 interpreter (default: python3/python)
+#   PYTHON_BIN                       Python 3 interpreter (default: python, else python3)
 #   WINDROID_KEYSTORE                debug keystore (default: ~/.android/debug.keystore)
 #   WINDROID_APK_OUT                 output dir (default: android/build)
 set -euo pipefail
@@ -84,7 +85,12 @@ ZIPALIGN="$BT/zipalign"; [ -x "$ZIPALIGN" ] || ZIPALIGN="$BT/zipalign.exe"
 
 PYTHON_BIN="${PYTHON_BIN:-}"
 if [ -z "$PYTHON_BIN" ]; then
-    if command -v python3 >/dev/null 2>&1; then PYTHON_BIN=python3; else PYTHON_BIN=python; fi
+    # Prefer `python` when present: on Windows/Git Bash `python3` may resolve to
+    # the Microsoft Store stub, which exits 49 without doing anything.
+    if command -v python >/dev/null 2>&1; then PYTHON_BIN=python
+    elif command -v python3 >/dev/null 2>&1; then PYTHON_BIN=python3
+    else die "Python 3 not found (set PYTHON_BIN)"
+    fi
 fi
 
 # Prefer the SDK's CMake + Ninja (both available on CI and local SDK installs).
@@ -117,19 +123,23 @@ rm -rf "$OUT/native" "$OUT/classes" "$OUT/dex" "$OUT/package"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/package/lib/arm64-v8a"
 
 # ---------------------------------------------------------------- native probe
-log "configuring native wnprobe (arm64-v8a, android-29, Release)"
+log "configuring native probes (arm64-v8a, android-29, Release)"
 "$CMAKE_BIN" -S "$(native_path "$ROOT")" -B "$(native_path "$OUT/native")" \
     -G Ninja \
     -DCMAKE_MAKE_PROGRAM="$(native_path "$(command -v ninja)")" \
     -DCMAKE_TOOLCHAIN_FILE="$(native_path "$NDK/build/cmake/android.toolchain.cmake")" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
-log "building wnprobe"
-"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe --parallel
-NATIVE_EXE="$OUT/native/host/wnprobe"
-[ -f "$NATIVE_EXE" ] || die "wnprobe binary not produced at $NATIVE_EXE"
-cp "$NATIVE_EXE" "$OUT/package/lib/arm64-v8a/libwnprobe_exec.so"
-log "native probe: $(wc -c < "$OUT/package/lib/arm64-v8a/libwnprobe_exec.so") bytes"
+log "building wnprobe and wnkernel"
+"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe wnkernel --parallel
+NATIVE_DIR="$OUT/native/host"
+for pair in "wnprobe:libwnprobe_exec.so" "wnkernel:libwnkernel_exec.so"; do
+    target="${pair%%:*}"
+    libname="${pair#*:}"
+    [ -f "$NATIVE_DIR/$target" ] || die "$target binary not produced at $NATIVE_DIR/$target"
+    cp "$NATIVE_DIR/$target" "$OUT/package/lib/arm64-v8a/$libname"
+    log "native probe $target: $(wc -c < "$OUT/package/lib/arm64-v8a/$libname") bytes"
+done
 
 # ---------------------------------------------------------------- Java -> dex
 log "compiling Java sources"
@@ -162,7 +172,7 @@ rm -f "$RES_ZIP" "$BASE_APK"
     --manifest "$(native_path "$ROOT/android/AndroidManifest.xml")" \
     -I "$(native_path "$ANDROID_JAR")" \
     --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code 1 --version-name 0.1.0 \
+    --version-code 2 --version-name 0.2.0 \
     "$(native_path "$RES_ZIP")"
 
 # ---------------------------------------------------------------- assemble APK
@@ -172,20 +182,23 @@ OUT_APK="$OUT/WinDroid-probe-debug.apk"
 rm -f "$UNSIGNED_APK" "$ALIGNED_APK" "$OUT_APK"
 log "packaging APK"
 "$PYTHON_BIN" - "$(native_path "$BASE_APK")" "$(native_path "$OUT/dex")" \
-    "$(native_path "$OUT/package/lib/arm64-v8a/libwnprobe_exec.so")" "$(native_path "$UNSIGNED_APK")" <<'PY'
+    "$(native_path "$OUT/package/lib/arm64-v8a/libwnprobe_exec.so")" \
+    "$(native_path "$OUT/package/lib/arm64-v8a/libwnkernel_exec.so")" \
+    "$(native_path "$UNSIGNED_APK")" <<'PY'
 import os
 import sys
 import zipfile
 
-base_apk, dex_dir, native_lib, out_apk = sys.argv[1:5]
+base_apk, dex_dir, wnprobe_lib, wnkernel_lib, out_apk = sys.argv[1:6]
 with zipfile.ZipFile(base_apk, "r") as src, zipfile.ZipFile(out_apk, "w", zipfile.ZIP_DEFLATED) as dst:
     for item in src.infolist():
         data = src.read(item.filename)
         dst.writestr(item, data)
     dst.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
-    # Native probe: stored uncompressed so zipalign -P 16 can page-align it;
-    # the ELF itself is linked with 16 KiB PT_LOAD alignment.
-    dst.write(native_lib, "lib/arm64-v8a/libwnprobe_exec.so", compress_type=zipfile.ZIP_STORED)
+    # Native probes: stored uncompressed so zipalign -P 16 can page-align them;
+    # both ELFs are linked with 16 KiB PT_LOAD alignment.
+    dst.write(wnprobe_lib, "lib/arm64-v8a/libwnprobe_exec.so", compress_type=zipfile.ZIP_STORED)
+    dst.write(wnkernel_lib, "lib/arm64-v8a/libwnkernel_exec.so", compress_type=zipfile.ZIP_STORED)
 print("packaged:", out_apk)
 PY
 

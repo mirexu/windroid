@@ -66,7 +66,7 @@ jobs:
         run: cmake --build build-android --parallel
 
   host-wnprobe-linux-arm64:
-    name: host-wnprobe (Linux arm64 native run)
+    name: host probes (Linux arm64 native run)
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
@@ -75,8 +75,11 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
 
-      - name: Build wnprobe
-        run: cmake --build build-linux-arm64 --target wnprobe --parallel
+      - name: Build wnprobe and wnkernel
+        run: cmake --build build-linux-arm64 --target wnprobe wnkernel --parallel
 
       - name: Run wnprobe
         run: ./build-linux-arm64/host/wnprobe
+
+      - name: Run wnkernel
+        run: ./build-linux-arm64/host/wnkernel

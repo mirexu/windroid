@@ -18,7 +18,7 @@
 
 </div>
 
-> **项目状态：pre-alpha（架构 + 宿主内核原型 + 真机探针 APK）。** 目前仓库里是架构文档、决策记录、社区规范和**可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表、地址空间模型、trap 分派，以及对象/句柄、等待同步、区段、文件等 NT 服务族，**110 个宿主单元测试**在 CI 通过；含 Android NDK `arm64-v8a` 交叉编译、Linux arm64 宿主探针 `wnprobe` 原生 CI 运行，以及**可安装的 Android 探针 APK** `dev.windroid.app`）。2027-01-01 在 **HONOR BKQ-AN00（Android 17 / API 37）** 上实测：普通 App 进程内成功接管 `svc`（seccomp/SIGSYS → `SvcTrap` → 用户态处理器 → 寄存器写回），**14/14 项运行时检查通过**，证据见 [docs/evidence/](docs/evidence/)。**尚未实现真实 PE 的加载与执行**，也还没有完整的 Android 运行时壳/会话守护。
+> **项目状态：pre-alpha（架构 + 用户态 NT 内核核心 + 真机内核探针 APK）。** 目前仓库里是架构文档、决策记录、社区规范和**可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表、地址空间模型、trap 分派，以及对象/句柄、等待同步、区段、文件等 NT 服务族，**110 个宿主单元测试**在 CI 通过；含 Android NDK `arm64-v8a` 交叉编译、Linux arm64 宿主探针 `wnprobe` 与 `wnkernel` 原生 CI 运行，以及**可安装的 Android 探针 APK** `dev.windroid.app` v0.2.0）。2027-01-01 在 **HONOR BKQ-AN00（Android 17 / API 37）** 上实测：普通 App 进程内成功接管 `svc`（seccomp/SIGSYS → `SvcTrap` → 用户态处理器 → 寄存器写回），并且**真实的 `NtKernel` 经同一条 SIGSYS 链路完成了 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose` 的统一关闭**，**34/34 项检查通过（14 项链路探针 + 20 项内核探针）**，证据见 [docs/evidence/](docs/evidence/)。**尚未实现真实 Windows PE 的加载与执行**（当前使用合成 PE 镜像验证导出表绑定），也还没有完整的 Android 运行时壳/会话守护。
 
 ## 这是什么
 
@@ -61,11 +61,11 @@ flowchart TB
 | 已有 | 还没有 |
 | --- | --- |
 | 架构设计、5 篇 ADR、路线图、术语表 | 真实 PE 加载与运行、PEB/TEB、`KUSER_SHARED_DATA`、加载器、进程/线程服务、系统进程 |
-| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表、地址空间模型、TrapFrame 与 `SvcTrap`、`NtKernel` 与 26 个内置处理器（内存、同步、区段、文件） | 完整的 Android 运行时壳与 JNI 集成、会话守护、fork 服务器 |
+| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表、地址空间模型、TrapFrame 与 `SvcTrap`、`NtKernel` 与 26 个内置处理器（内存、同步、区段、文件）；`NtKernel` 已由 `wnkernel` 在真机上经 SIGSYS 驱动 | 完整的 Android 运行时壳与 JNI 集成、会话守护、fork 服务器 |
 | 对象/句柄管理、等待与同步、区段与视图映射、文件服务（内存后端/宿主目录后端）、`NtClose` 跨服务族统一关闭 | — |
-| `host/wnprobe` 原型（raw `svc`、seccomp `SECCOMP_RET_TRAP`、`SIGSYS`、`ucontext` 映射）与 110 个宿主单元测试 | Windows 镜像下载/解包、注册表、图形与音频、更多机型的兼容性矩阵 |
-| **可安装的 Android 探针 APK**（`dev.windroid.app`，minSdk 29 / targetSdk 34，debug 签名，16 KiB 页对齐）：内置 `wnprobe` 并在启动时于 App 进程内运行；在 HONOR BKQ-AN00（Android 17 / API 37）上 **14/14 PASS**。由免 Gradle 的 `android/build_apk.sh` 与 GitHub Actions 构建 | 完整的 Windows 兼容层（ALPC、Win32k、GDI、网络等）；正式发布签名与多机型兼容矩阵 |
-| CI（Ubuntu GCC/Clang、Windows MSVC、Android NDK arm64 交叉编译、Linux arm64 原生 `wnprobe`、Android APK 构建与产物上传）、Issue/PR 模板、社区规范 | — |
+| `host/wnprobe`（raw `svc`、seccomp `SECCOMP_RET_TRAP`、`SIGSYS`、`ucontext` 映射）与 `host/wnkernel`（经同一 SIGSYS 链路驱动真实 `NtKernel`）两个宿主探针，以及 110 个宿主单元测试 | 真实 Windows 镜像下载/解包、注册表、图形与音频、更多机型的兼容性矩阵 |
+| **可安装的 Android 探针 APK**（`dev.windroid.app` v0.2.0，minSdk 29 / targetSdk 34，debug 签名，16 KiB 页对齐）：内置 `wnprobe` 与 `wnkernel` 并在启动时于 App 进程内依次运行；在 HONOR BKQ-AN00（Android 17 / API 37）上 **34/34 PASS**（14 项链路检查 + 20 项内核检查）。由免 Gradle 的 `android/build_apk.sh` 与 GitHub Actions 构建 | 完整的 Windows 兼容层（ALPC、Win32k、GDI、网络等）；正式发布签名与多机型兼容矩阵 |
+| CI（Ubuntu GCC/Clang、Windows MSVC、Android NDK arm64 交叉编译、Linux arm64 原生 `wnprobe`/`wnkernel`、Android APK 构建与产物上传）、Issue/PR 模板、社区规范 | — |
 
 逐项任务与退出标准见 **[roadmap](docs/roadmap.md)**。
 
@@ -79,11 +79,11 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。CI 包含 Android NDK `arm64-v8a` 交叉编译 job，以及在 `ubuntu-24.04-arm` runner 上原生构建并运行 `host/wnprobe` 的 job；宿主探针的构建与运行说明见 [host/README.md](host/README.md)。
+当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。CI 包含 Android NDK `arm64-v8a` 交叉编译 job，以及在 `ubuntu-24.04-arm` runner 上原生构建并运行 `host/wnprobe` 与 `host/wnkernel` 的 job；宿主探针的构建与运行说明见 [host/README.md](host/README.md)。
 
 ### 在 Android 真机上运行探针 APK
 
-仓库里已经有一个**可安装的探针 APK**（包名 `dev.windroid.app`，minSdk 29，targetSdk 34，arm64-v8a，debug 签名，仅用于测试）。它不依赖 Gradle：`android/build_apk.sh` 使用 Android SDK 的 NDK/CMake、`javac`、`d8`、`aapt2`、`zipalign`、`apksigner` 直接产出 APK；GitHub Actions 的 [Android APK workflow](https://github.com/mirexu/windroid/actions/workflows/android-apk.yml) 每次构建并上传名为 `windroid-probe-apk` 的产物。
+仓库里已经有一个**可安装的探针 APK**（包名 `dev.windroid.app`，v0.2.0，minSdk 29，targetSdk 34，arm64-v8a，debug 签名，仅用于测试）。它不依赖 Gradle：`android/build_apk.sh` 使用 Android SDK 的 NDK/CMake、`javac`、`d8`、`aapt2`、`zipalign`、`apksigner` 直接产出 APK；GitHub Actions 的 [Android APK workflow](https://github.com/mirexu/windroid/actions/workflows/android-apk.yml) 每次构建并上传名为 `windroid-probe-apk` 的产物。
 
 ```sh
 # 1) 本地构建（需要 Android SDK：platforms;android-35、build-tools;35.0.0、ndk;27.2.12479018、cmake;3.22.1，JDK 17）
@@ -95,9 +95,9 @@ adb install -r android/build/WinDroid-probe-debug.apk
 adb shell am start -n dev.windroid.app/.MainActivity
 ```
 
-也可以在 Actions 的 Android APK 运行记录里直接下载构建产物。App 启动后会在应用进程内运行内置的 `wnprobe`（`lib/arm64-v8a/libwnprobe_exec.so`），界面显示设备/系统信息和 **ALL PASS** 或失败输出；原始报告写在 App 私有目录，可通过 `adb shell run-as dev.windroid.app cat files/probe-report.txt` 查看。已验证环境与证据见 [docs/evidence/](docs/evidence/)。
+也可以在 Actions 的 Android APK 运行记录里直接下载构建产物。App 启动后会在应用进程内依次运行两个原生探针：`wnprobe`（`lib/arm64-v8a/libwnprobe_exec.so`，验证 `svc` → seccomp/SIGSYS → 用户态处理器 → 寄存器写回）与 `wnkernel`（`lib/arm64-v8a/libwnkernel_exec.so`，通过同一条链路驱动真实的 `NtKernel`，覆盖 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose` 统一关闭）；界面显示设备/系统信息、**ALL PASS**（34 项）或失败输出。原始报告写在 App 私有目录，可通过 `adb shell run-as dev.windroid.app cat files/probe-report.txt` 查看。已验证环境与证据见 [docs/evidence/](docs/evidence/)。
 
-> 说明：探针验证的是“普通 App 进程内 `svc` → seccomp/SIGSYS → 用户态处理器 → 寄存器写回”这条链路，**不是运行 Windows 程序**。真实 PE 加载/执行、PEB/TEB、会话守护与完整 Android 壳仍在路线图 M1/M2 中。
+> 说明：探针验证的是“普通 App 进程内 `svc` → seccomp/SIGSYS → 用户态处理器 → 寄存器写回”这条链路，以及 `NtKernel` 的核心服务能在真实 App 进程里经该链路正确应答；它**不是运行 Windows 程序**，服务绑定用的是合成 PE 镜像。真实 Windows PE 加载/执行、PEB/TEB、会话守护与完整 Android 壳仍在路线图 M1/M2 中。
 
 ## 文档地图
 
@@ -108,9 +108,9 @@ adb shell am start -n dev.windroid.app/.MainActivity
 | [docs/roadmap.md](docs/roadmap.md) | M0–M6 里程碑、任务清单、退出标准 |
 | [docs/glossary.md](docs/glossary.md) | NT/Android/项目术语 |
 | [docs/research/memory-model.md](docs/research/memory-model.md) | M1 内存模型与地址空间：已实现的记账语义、首批 NT 处理器、与 Windows 的差异和已知限制 |
-| [host/README.md](host/README.md) | 宿主原型 `wnprobe`：seccomp/SIGSYS 探针、构建方法、已验证与未验证事项 |
+| [host/README.md](host/README.md) | 宿主探针 `wnprobe` 与 `wnkernel`：seccomp/SIGSYS 链路、真实 `NtKernel` 真机探针、构建方法、已验证与未验证事项 |
 | [android/README.md](android/README.md) | Android 探针 APK：无需 Gradle 的构建脚本、应用结构、CI 产物、16 KiB 页对齐 |
-| [docs/evidence/README.md](docs/evidence/README.md) | 真机验证证据：HONOR BKQ-AN00（Android 17 / API 37）App 域探针报告与截图、复现命令 |
+| [docs/evidence/README.md](docs/evidence/README.md) | 真机验证证据：HONOR BKQ-AN00（Android 17 / API 37）App 域 34/34 检查通过的报告与截图、复现命令 |
 | [docs/adr/](docs/adr/) | 架构决策记录（路线、clean-room、许可证、Prism、服务号绑定） |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 如何参与、开发环境、代码风格、DCO |
 | [GOVERNANCE.md](GOVERNANCE.md) | 治理、共识与 RFC 流程 |
@@ -149,4 +149,4 @@ WinDroid **不是安全沙箱**。Windows 程序以 App 的 Linux UID 运行，�
 
 **WinDroid** is an open-source (GPL-3.0) project to run Windows programs natively on ordinary ARM64 Android phones **without root or a VM**, using a user-mode NT kernel (`wnkernel`) inside a normal app. Each Windows process is a Linux process; guest `svc` instructions are trapped and dispatched to handlers registered by `Nt*` name, with service numbers discovered dynamically from the image's `ntdll.dll`/`win32u.dll` stubs. Real Windows user-mode binaries (including Microsoft's loader) do the rest. x64/x86 support is planned via Windows 11 Arm's Prism, not a custom translator. WinDroid is an independent implementation: it does not depend on any other project's code, runtime or fork.
 
-**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the host-testable C++20 core (`windroid_core`: PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table, `TrapFrame`/`SvcTrap` dispatch, bookkeeping `AddressSpace` model, and 26 named `NtKernel` handlers covering memory, synchronization objects, sections and files) is implemented with 110 unit tests passing in CI on Linux (GCC/Clang) and Windows (MSVC), plus an Android NDK `arm64-v8a` cross-compile check. A host probe `host/wnprobe` exercises raw `svc`, seccomp `SECCOMP_RET_TRAP`, `SIGSYS` handling and `ucontext` ↔ `TrapFrame` mapping on Linux arm64 CI. The repository also ships an installable debug-signed **Android probe APK** (`dev.windroid.app`, arm64-v8a, API 29+, built without Gradle by `android/build_apk.sh` and uploaded as a GitHub Actions artifact) that runs the probe inside a normal app process. On a real **HONOR BKQ-AN00 (Android 17 / API 37)** it passed **14/14 checks in the app domain** (evidence in [docs/evidence/](docs/evidence/)); because the app inherits the zygote seccomp policy, which traps Linux syscall 18, the parent isolation probe for that syscall is skipped in `--app-domain` mode. Real PE loading/execution, PEB/TEB, the full Android runtime shell and real backing stores are **not implemented yet**. See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), [docs/research/memory-model.md](docs/research/memory-model.md), [host/README.md](host/README.md) and [android/README.md](android/README.md) (Chinese; English translations welcome) to contribute.
+**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the host-testable C++20 core (`windroid_core`: PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table, `TrapFrame`/`SvcTrap` dispatch, bookkeeping `AddressSpace` model, and 26 named `NtKernel` handlers covering memory, synchronization objects, sections and files) is implemented with 110 unit tests passing in CI on Linux (GCC/Clang) and Windows (MSVC), plus an Android NDK `arm64-v8a` cross-compile check. Two host probes run on Linux arm64 CI: `host/wnprobe` exercises raw `svc`, seccomp `SECCOMP_RET_TRAP`, `SIGSYS` handling and `ucontext` ↔ `TrapFrame` mapping, and `host/wnkernel` drives the real `NtKernel` through the same SIGSYS path (PE export binding, virtual memory, events, sections, files, unified `NtClose`). The repository also ships an installable debug-signed **Android probe APK** (`dev.windroid.app` v0.2.0, arm64-v8a, API 29+, built without Gradle by `android/build_apk.sh` and uploaded as a GitHub Actions artifact) that runs both probes inside a normal app process. On a real **HONOR BKQ-AN00 (Android 17 / API 37)** it passed **34/34 checks in the app domain** (14 chain checks + 20 kernel checks, evidence in [docs/evidence/](docs/evidence/)); because the app inherits the zygote seccomp policy, which traps Linux syscall 18, the parent isolation probe for that syscall is skipped in `--app-domain` mode. Real Windows PE loading/execution, PEB/TEB, the full Android runtime shell and real backing stores are **not implemented yet** (the kernel probe binds services from a synthetic PE image). See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), [docs/research/memory-model.md](docs/research/memory-model.md), [host/README.md](host/README.md) and [android/README.md](android/README.md) (Chinese; English translations welcome) to contribute.

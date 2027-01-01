@@ -17,15 +17,34 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs the packaged wnprobe executable as a child process of the app and
- * captures its stdout. The executable is stored in the APK's native library
- * directory as libwnprobe_exec.so so that Android extracts it as an
- * executable file (app data directories are W^X-protected since Android 10).
+ * Runs two packaged native probe executables as child processes of the app and
+ * captures their stdout:
+ *
+ *   stage 1/2  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
+ *                          ucontext -> TrapFrame (the bare trap path).
+ *   stage 2/2  wnkernel  - the real in-process NtKernel driven through that same
+ *                          path: PE-derived NT service numbers, virtual memory,
+ *                          manual-reset events, sections, files and NtClose.
+ *
+ * The executables are stored in the APK's native library directory as
+ * libwnprobe_exec.so and libwnkernel_exec.so so that Android extracts them as
+ * executable files (app data directories are W^X-protected since Android 10).
  */
 final class ProbeRunner {
     static final String TAG = "WinDroidProbe";
     static final String REPORT_FILE = "probe-report.txt";
     private static final int TIMEOUT_SECONDS = 30;
+
+    /** Native probe executables in the order they are run. */
+    private static final String[] EXECUTABLES = {
+            "libwnprobe_exec.so",
+            "libwnkernel_exec.so",
+    };
+
+    private static final String[] STAGE_TITLES = {
+            "stage 1/2: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
+            "stage 2/2: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+    };
 
     static final class Result {
         String output = "";
@@ -36,6 +55,14 @@ final class ProbeRunner {
         long elapsedMs = 0;
     }
 
+    private static final class Stage {
+        String output = "";
+        int exitCode = -1;
+        int checks = 0;
+        int failures = 0;
+        boolean passed = false;
+    }
+
     private ProbeRunner() {
     }
 
@@ -43,8 +70,50 @@ final class ProbeRunner {
         final Result result = new Result();
         final long startedAt = System.currentTimeMillis();
         final StringBuilder log = new StringBuilder();
-        final File exe = new File(context.getApplicationInfo().nativeLibraryDir, "libwnprobe_exec.so");
-        log.append("$ ").append(exe.getAbsolutePath()).append('\n');
+        boolean allStagesPassed = true;
+        result.exitCode = 0;
+
+        for (int i = 0; i < EXECUTABLES.length; i++) {
+            final Stage stage = runStage(context, EXECUTABLES[i]);
+            log.append("==== ").append(STAGE_TITLES[i]).append(" ====\n");
+            log.append(stage.output);
+            if (!stage.output.endsWith("\n")) {
+                log.append('\n');
+            }
+            result.checks += stage.checks;
+            result.failures += stage.failures;
+            if (!stage.passed) {
+                allStagesPassed = false;
+            }
+            if (stage.exitCode != 0) {
+                // Any failing stage makes the merged run fail with its exit code.
+                result.exitCode = stage.exitCode;
+            }
+            Log.i(TAG, String.format(Locale.US, "stage %s: %s checks=%d failures=%d exit=%d",
+                    EXECUTABLES[i], stage.passed ? "PASS" : "FAIL", stage.checks, stage.failures,
+                    stage.exitCode));
+        }
+
+        result.output = log.toString();
+        result.passed = allStagesPassed && result.exitCode == 0 && result.checks > 0
+                && result.failures == 0;
+        result.elapsedMs = System.currentTimeMillis() - startedAt;
+
+        for (String line : result.output.split("\n")) {
+            Log.i(TAG, line);
+        }
+        Log.i(TAG, String.format(Locale.US, "RESULT %s checks=%d failures=%d exit=%d elapsedMs=%d",
+                result.passed ? "PASS" : "FAIL", result.checks, result.failures, result.exitCode,
+                result.elapsedMs));
+        writeReport(context, result);
+        return result;
+    }
+
+    private static Stage runStage(Context context, String exeName) {
+        final Stage stage = new Stage();
+        final StringBuilder log = new StringBuilder();
+        final File exe = new File(context.getApplicationInfo().nativeLibraryDir, exeName);
+        log.append("$ ").append(exe.getAbsolutePath()).append(" --app-domain\n");
         Log.i(TAG, "runner: exe=" + exe.getAbsolutePath() + " exists=" + exe.exists()
                 + " canExecute=" + exe.canExecute());
 
@@ -53,9 +122,10 @@ final class ProbeRunner {
             if (!exe.isFile()) {
                 throw new IOException("probe executable not found: " + exe.getAbsolutePath());
             }
-            // --app-domain: the probe skips its parent-side raw syscall 18
-            // isolation step, because an app process inherits the zygote
-            // seccomp filter and has no SIGSYS handler installed in the parent.
+            // --app-domain: both probes skip app-domain-unsafe parent-side raw
+            // syscalls, because an app process inherits the zygote seccomp
+            // filter. Inside the probe the SIGSYS handler is installed before
+            // any trapped syscall is made.
             ProcessBuilder builder = new ProcessBuilder(exe.getAbsolutePath(), "--app-domain");
             builder.redirectErrorStream(true);
             builder.directory(context.getFilesDir());
@@ -84,10 +154,10 @@ final class ProbeRunner {
                 captured.append("\n[runner] TIMEOUT after ").append(TIMEOUT_SECONDS).append("s\n");
             }
             reader.join(2000);
-            result.exitCode = finished && process.isAlive() == false ? process.exitValue() : -999;
+            stage.exitCode = finished && process.isAlive() == false ? process.exitValue() : -999;
             log.append(captured);
         } catch (Throwable t) {
-            result.exitCode = -1;
+            stage.exitCode = -1;
             log.append("[runner] ").append(t).append('\n');
             Log.e(TAG, "runner failed", t);
         } finally {
@@ -96,28 +166,19 @@ final class ProbeRunner {
             }
         }
 
-        result.output = log.toString();
-        for (String line : result.output.split("\n")) {
+        stage.output = log.toString();
+        for (String line : stage.output.split("\n")) {
             String trimmed = line.trim();
             if (trimmed.startsWith("[PASS] ")) {
-                result.checks++;
+                stage.checks++;
             } else if (trimmed.startsWith("[FAIL] ")) {
-                result.checks++;
-                result.failures++;
+                stage.checks++;
+                stage.failures++;
             }
         }
-        result.passed = result.exitCode == 0 && result.checks > 0 && result.failures == 0
-                && result.output.contains("ALL PASS");
-        result.elapsedMs = System.currentTimeMillis() - startedAt;
-
-        for (String line : result.output.split("\n")) {
-            Log.i(TAG, line);
-        }
-        Log.i(TAG, String.format(Locale.US, "RESULT %s checks=%d failures=%d exit=%d elapsedMs=%d",
-                result.passed ? "PASS" : "FAIL", result.checks, result.failures, result.exitCode,
-                result.elapsedMs));
-        writeReport(context, result);
-        return result;
+        stage.passed = stage.exitCode == 0 && stage.checks > 0 && stage.failures == 0
+                && stage.output.contains("ALL PASS") && !stage.output.contains("FAILED (");
+        return stage;
     }
 
     private static void writeReport(Context context, Result result) {
