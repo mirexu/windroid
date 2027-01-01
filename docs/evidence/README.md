@@ -2,6 +2,30 @@
 
 这里保存 WinDroid 探针在真实 Android 设备上的原始运行结果，供复查与回归对比。
 
+## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.7.0（用户自备精简镜像经 SAF 校验导入：47/47 → 70/70；损坏镜像被拒绝）
+
+| 项目 | 结果 |
+| --- | --- |
+| 测试包 | `dev.windroid.app`，debug 签名，versionCode 7 / versionName 0.7.0，minSdk 29 / targetSdk 34，arm64-v8a；29,942,713 字节，SHA-256 `0c03a9c3d519298760eae59af8debcfe41a53a80c88d50e21710d2838dbdb680`。 |
+| 清空 | `adb install -r` 后 `force-stop`；通过 `run-as dev.windroid.app` 删除旧 `files/root`、staging/backup、`files/image-summary.txt`、旧报告及用户样本诊断文件；确认 `files/` 空。此后没有 `run-as` 复制任何 DLL/EXE 进私有目录。 |
+| 导入前 | 冷启动 App，自动探针 `result=PASS checks=47 failures=0 exit=0 elapsedMs=416`；stage 4/5/6 因缺可选样本 SKIP；界面显示 v0.7.0、`47 项检查全部通过` 与“Windows 镜像 未导入”。截图 [`windroid-image-before-import-v070-honor-bkq-an00.png`](windroid-image-before-import-v070-honor-bkq-an00.png)（1256×2760，374,229 字节）。 |
+| 用户自备文件 | Windows 11 ARM64 build 26300.9457；本阶段 `.wdimg` 只含 `cmd-core` 8 文件：`Windows/System32/{cmd.exe,ntdll.dll,kernelbase.dll,kernel32.dll,ucrtbase.dll,apisetschema.dll,locale.nls}` 与 `Windows/System32/en-US/cmd.exe.mui`。原始大小合计 **17,012,408 字节**；未提交到仓库/APK/CI。 |
+| 精简容器 | `python tools/windroid_image.py pack <user-tree> -o windroid-cmd-core.wdimg --profile cmd-core`；`windroid-image/1`，ARM64，`manifest.json`+8 文件，DEFLATE；**6,240,043 字节**，SHA-256 `d0125362dc2a1579286ae481ec12f79ba75f09e10d4969982ca979f4006550b9`。它只是本项目白名单 ZIP 容器，不是微软 WIM/ESD，也不是完整系统展开。 |
+| 真机导入 | 把 `.wdimg` `adb push` 到 `/sdcard/Download/`；App 按钮打开 Android DocumentsUI，搜索并选中 `windroid-cmd-core.wdimg`。App 在后台流式校验清单、精确路径、大小、ZIP CRC 与 SHA-256；全部通过后替换 `files/root/`。界面状态变为“Windows 镜像 已就绪 / 精简镜像 cmd-core · 8 个文件 · 17,012,408 字节 · 导入于 2027-01-01 18:12:09”，并自动重跑。 |
+| 导入后探针 | `result=PASS checks=70 failures=0 exit=0 elapsedMs=1416`，报告时间 `2027-01-01 18:12:10`；无镜像时跳过的第四/五/六阶段现为 18/1/4 项 PASS，合计 14+20+13+18+1+4=70。真实第六阶段 `invocations=1531 events=1531 continuations=1 bad_outcomes=0 bad_traps=0 crash_signal=0`、退出码 0，`ver` 仍输出 `Microsoft Windows [Version 10.0.26300.0]`，`dir C:\` 仍为 437 字节目录列表。 |
+| 持久化检查 | `run-as ... ls -lR files/root` 仅见 8 个导入文件、`Windows`/`en-US` 目录及检测生成的 `windroid-ver.txt`（44 字节）、`windroid-dir.txt`（437 字节）；无手工拷贝样本的残留。`files/image-summary.txt` 共 91 字节，UTF-8 摘要与界面一致。 |
+| 负向真机验证 | 同一镜像副本倒数第 4096 字节 XOR `0x5A`（SHA-256 `25e153d5ba66760da5032aa35675d4fc355d384fa6a60538e31aa4032ec9fa12`），push 后再次经 SAF 导入。5 秒后界面显示红色“镜像导入失败 / 原 files/root/ 未被替换 · invalid entry CRC (expected 0x2d0de18a but got 0x84812b68)”。`image-summary.txt` 仍为 18:12:09 的旧摘要；`files/` 仅 `image-summary.txt`、`probe-report.txt`、`root`，无 staging/backup 残留；旧报告仍为 70/70、`cmd.exe` 549,888 字节时间戳未变。 |
+| 自动化 | Python 工具单测 20 项（`tests/tools/test_windroid_image.py`）：本机 Windows 19 通过、1 项大小写冲突用例因不区分大小写文件系统跳过；覆盖清单/路径冲突/CRC/截断/超限/解包等。Android APK 构建脚本 `exit 0` 并 `apksigner verify` 通过；宿主核心 C++ 单测 154 项通过（回归见构建日志/CI）。 |
+
+**v0.7.0 证据文件：**
+
+- [`windroid-image-before-import-v070-honor-bkq-an00.png`](windroid-image-before-import-v070-honor-bkq-an00.png)：清空后、导入前，v0.7.0，`ALL PASS 47`，状态“Windows 镜像 未导入”；SHA-256 `cdbdd39f97c9acb0415a64743a612ef2c993c0df0278795e5f3e9b577ea3aef0`。
+- [`windroid-image-imported-v070-honor-bkq-an00.png`](windroid-image-imported-v070-honor-bkq-an00.png)：经系统文件选择器导入后，v0.7.0，`ALL PASS 70 项 · exit=0 · 1416 ms`，状态“Windows 镜像 已就绪，cmd-core · 8 个文件 · 17,012,408 字节 · 导入于 2027-01-01 18:12:09”；SHA-256 `ae339f6a72e6d8ecca913c6a4718326ee27d66e5cc50c1b26ff8e340a070d63e`。
+- [`windroid-image-rejected-v070-honor-bkq-an00.png`](windroid-image-rejected-v070-honor-bkq-an00.png)：故意损坏镜像，界面显示“镜像导入失败；原 files/root/ 未被替换；invalid entry CRC (expected 0x2d0de18a but got 0x84812b68)”，状态卡仍是 18:12:09 已就绪旧镜像；SHA-256 `81d38bff8b2a38ed86d7ae0abf6662e5dd0439bad702ef52a6e10a0ada8eb4d9`。
+- [`windroid-image-import-v070-probe-report.txt`](windroid-image-import-v070-probe-report.txt)：真机 App 私有 `files/probe-report.txt` 原样取回（LF 规范化，14,711 字节，SHA-256 `5fbf04587134cb622c4460f593360b93a9bd86fac3333b719c5e55a88b8234ca`），含完整 `result=PASS checks=70`、导入文件的报告阶段 18/1/4 项与真实 `cmd.exe` 三条最终 PASS。不含微软二进制。
+
+**v0.7.0 边界：** 这次真机验证证明“用户自备的合法精简容器能经系统选择器安全进入 App、校验失败不破坏旧安装、成功即自动运行”。它**没有**证明 WIM/ESD/ISO 解析、完整 Windows 目录展开、驱动/注册表/启动文件安装或系统启动。当前只接受 `cmd-core` 的精确 8 个文件；`windroid_image.py` 是白名单打包器，不是通用压缩/解压器。系统启动适配属于后续阶段（[ADR-0009](../adr/0009-slim-image-import.md)、[路线图 M3](../roadmap.md)）。
+
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.6.0（真实 `cmd.exe` 在 App 域进程内执行，70/70）
 
 | 项目 | 值 |
@@ -191,6 +215,6 @@ adb shell "cat /data/local/tmp/ntdll.dll | run-as dev.windroid.app sh -c 'cat > 
 ## 已知差异与限制
 
 - 应用进程继承 zygote 的 seccomp 策略：在 HONOR Android 17 上，未装 SIGSYS 处理器时父进程的 raw `svc #0` x8=18 被 `SECCOMP_RET_TRAP` 终止（Java 侧 `exit=159`），所以 App 模式使用 `--app-domain` 跳过父进程该隔离探测，14 项检查中第 14 项相应变为确认父进程 `getpid()` 正常。其它机型/Android 版本/OEM 的策略可能不同，欢迎提交兼容性矩阵报告。
-- v0.1–v0.4 的历史证据证明探针链路、`wnkernel` 驱动的 `NtKernel` 核心服务，以及真实 `ntdll.dll` 服务槽的门控改写；v0.5.0 增加真实镜像静态加载。**v0.6.0 起，证据进一步覆盖普通 App 进程内真实微软用户态加载器与真实 `cmd.exe` 的受控执行**（见顶部 v0.6.0 节、[ADR-0008](../adr/0008-real-cmd-execution.md)）；`wnkernel`/`wnpe` 的历史报告仍基于合成 PE 或自制 guest，`wrealimage` 仍只做静态加载。
-- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；**v0.6.0 最新判定**以 `result=PASS checks=70 failures=0 exit=0`、各阶段标题 `stage N/6`、`wnrealinit` 的 `[PASS] cmd.exe` 输出证据与 `result: PASS real Windows ARM64 cmd.exe ran in-process and exited cleanly` 为准；缺少可选样本时 SKIP 不计入检查数。v0.5.0 历史证据以 `checks=66` 为准，v0.4.0 以 `checks=65` 为准，v0.3.0 以 `checks=47` 为准，v0.2.0 以 `checks=34` 为准，v0.1.0 以 `checks=14` 为准。
+- v0.1–v0.4 的历史证据证明探针链路、`wnkernel` 驱动的 `NtKernel` 核心服务，以及真实 `ntdll.dll` 服务槽的门控改写；v0.5.0 增加真实镜像静态加载。**v0.6.0 起，证据进一步覆盖普通 App 进程内真实微软用户态加载器与真实 `cmd.exe` 的受控执行**（见 v0.6.0 节、[ADR-0008](../adr/0008-real-cmd-execution.md)）；v0.7.0 增加用户自备 `cmd-core` `.wdimg` 的系统选择器导入、全量校验、失败保留旧树与自动重跑（见顶部 v0.7.0 节、[ADR-0009](../adr/0009-slim-image-import.md)）。`wnkernel`/`wnpe` 的历史报告仍基于合成 PE 或自制 guest，`wrealimage` 仍只做静态加载；v0.7.0 没有新增对完整 WIM/ISO 或系统启动的支持。
+- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；**v0.6.0/v0.7.0 完整样本判定**以 `result=PASS checks=70 failures=0 exit=0`、各阶段标题 `stage N/6`、`wnrealinit` 的 `[PASS] cmd.exe` 输出证据与 `result: PASS real Windows ARM64 cmd.exe ran in-process and exited cleanly` 为准；缺少可选样本时 SKIP 不计入检查数（无镜像 v0.7.0 为 47）。v0.5.0 历史证据以 `checks=66` 为准，v0.4.0 以 `checks=65` 为准，v0.3.0 以 `checks=47` 为准，v0.2.0 以 `checks=34` 为准，v0.1.0 以 `checks=14` 为准。
 - v0.5.0 的 `wrealimage` 静态加载器只做解析、重定位和 IAT 校验，不执行任何微软代码；v0.6.0 的真实执行发生在独立的 `wnrealinit` 研究探针中，当前覆盖 `cmd.exe /c ver`、`/c dir C:\` 经重定向到 `C:\` 的输出。仍**没有**交互式控制台、完整 Win32k/GDI、网络、多进程会话、通用异常/APC/线程模型与任意 Windows 应用的广泛兼容；`win32u` 运行时与通用系统服务仍是后续路线图工作。

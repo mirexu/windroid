@@ -17,12 +17,12 @@
 
 </div>
 
-> **项目状态：research prototype（v0.6.0，M2 真机里程碑已达成）。** 2027-01-01 在 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 的普通 Android App 进程内，WinDroid 0.6.0 依次通过 **70/70 项检查**。第六阶段 `wnrealinit` 加载用户自备的真实 Windows 11 ARM64（build 26300）`cmd.exe`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll` 以及系统资源，进入微软用户态加载器路径，在同一个 Android 进程里实际执行了 `cmd.exe /c ver` 与 `cmd.exe /c dir C:\`，内核以退出码 `0` 正常终止：
+> **项目状态：research prototype（v0.7.0，精简镜像导入已真机验证；M2 真机里程碑于 v0.6.0 达成）。** 2027-01-01 在 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 的普通 Android App 进程内，清空用户文件后 v0.7.0 自动探针先得到无镜像的 **47/47**（可选阶段 SKIP）；通过系统文件选择器导入用户自备的 **6,240,043 字节 `cmd-core` `.wdimg` 精简镜像**后，App 校验清单、大小与逐文件 SHA-256、替换 `files/root/` 并自动重跑，六阶段达到 **70/70 PASS**（`exit=0`，`elapsedMs=1416`）。第六阶段 `wnrealinit` 加载真实 Windows 11 ARM64（build 26300）`cmd.exe`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`、`apisetschema.dll`、`locale.nls` 与 `en-US/cmd.exe.mui`，进入微软用户态加载器路径，在同一个 Android 进程里实际执行了 `cmd.exe /c ver` 与 `cmd.exe /c dir C:\`，内核以退出码 `0` 正常终止：
 >
 > - `ver` 输出 `Microsoft Windows [Version 10.0.26300.0]`；
 > - `dir C:\` 输出 C 盘卷标 `WinDroid` 与目录列表（437 字节）。
 >
-> 真机完整报告与截图见 [docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt](docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[第六阶段终端截图](docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。APK 与仓库**不包含任何微软二进制**；`cmd.exe` 等文件由用户从自己的 Windows 镜像提取并放入 App 私有目录。
+> v0.7.0 导入后报告与截图见 [报告](docs/evidence/windroid-image-import-v070-probe-report.txt)、[导入前 47 项](docs/evidence/windroid-image-before-import-v070-honor-bkq-an00.png)、[导入后 70 项](docs/evidence/windroid-image-imported-v070-honor-bkq-an00.png)。另用故意翻转 1 字节的 `.wdimg` 真机复测：导入被拒绝（`invalid entry CRC`），界面明确显示“原 files/root/ 未被替换”，既有镜像与探针结果保留，见[拒绝损坏镜像截图](docs/evidence/windroid-image-rejected-v070-honor-bkq-an00.png)。v0.6.0 的[完整报告](docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)与[第六阶段终端截图](docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)保留作历史证据。APK 与仓库**不包含任何微软二进制**；`cmd.exe` 等文件由用户从自己的 Windows 镜像提取，或打包为精简 `.wdimg` 后用 App 导入。
 
 ## 这是什么
 
@@ -38,7 +38,7 @@ WinDroid 是一个独立的**用户态 Windows NT 兼容层**：
 
 WinDroid 是独立设计、独立实现的用户态 NT 内核项目（[ADR-0002](docs/adr/0002-clean-room-from-scratch.md)）：**不依赖任何同类项目的代码、运行库、分支或发行版**。我们借鉴公开资料中经过验证的方法论和 ABI 事实，架构、接口、实现与发布由本项目自主维护。
 
-## 实际能力与边界（v0.6.0）
+## 实际能力与边界（v0.7.0）
 
 **已经真机验证：**
 
@@ -46,7 +46,8 @@ WinDroid 是独立设计、独立实现的用户态 NT 内核项目（[ADR-0002]
 - 可移植核心 `windroid_core`：PE32+ 导入/导出解析、API Set Schema 解析、真实镜像加载器（转发导出、重定位、IAT）、服务桩扫描、门控桩改写、地址空间与真实宿主页后备、对象/句柄、同步、区段（文件/页文件/匿名/图像，视图物化与保护）、文件与卷信息、系统信息、进程、线程池属性、NLS、注册表 Hive 静态解析等；**154 个宿主单元测试**在 Linux GCC/Clang 与 Windows MSVC 通过。
 - `NtKernel` 提供 **29 个内置服务处理器**；`wnrealinit` 在真机从真实 `ntdll.dll` 的 2509 个命名导出、979 个服务桩、489 个唯一 SSN 中按名字绑定 40 个处理器，并将 979/979 个桩改写为门控桩。
 - 真实微软用户态代码的**端到端执行**：在 v0.6.0 App 域第六阶段中，`wnrealinit` 使用真实的 `LdrInitializeThunk`、加载器初始化、KnownDlls、NLS 与文件/区段路径完成 `cmd.exe` 初始化。一次真机运行完成 1558 次系统调用分派，`bad_outcomes=0`、`bad_traps=0`、`crash_signal=0`，最终 `NtTerminateProcess` 退出码 `0`，`ver` 与 `dir C:\` 的实际输出通过校验。
-- 可安装 Android 探针 APK `dev.windroid.app` v0.6.0（versionCode 6，minSdk 29 / targetSdk 34，arm64-v8a，debug 签名，16 KiB 页对齐）：一个 App 进程内依次运行六个原生阶段并以 **70/70 PASS**。本次最终重建并安装复测的本地 APK 为 29,926,329 字节，SHA-256 `49fa95dacb0bd4f8cfc9330503210b888019ed6ff139afc533cf68e8c2acfd02`。
+- **精简 Windows 镜像工作流（v0.7.0）**：`tools/windroid_image.py` 从用户自备的 Windows ARM64 系统树按 `cmd-core` 白名单生成 `.wdimg`（ZIP 容器 + `manifest.json` + 逐文件 SHA-256）。同一 build 26300 样本实测把 **8 个文件、17,012,408 字节**原始文件打成 **6,240,043 字节**镜像（约 36.7% 的原始大小；不是完整 Windows 发行版）。Android 端通过系统 SAF 文件选择器导入：只在所有条目、解压大小、SHA-256 与 ZIP CRC 校验通过后才原子替换 `files/root/`，并自动重跑探针。**当前仅支持 `windroid-image/1` + `cmd-core` + `arm64` 这一精确 8 文件配置**；不会把任意 ISO 直接变成可运行系统，也不是部分安装/通用压缩器。
+- 可安装 Android 探针 APK `dev.windroid.app` v0.7.0（versionCode 7，minSdk 29 / targetSdk 34，arm64-v8a，debug 签名，16 KiB 页对齐）：App 进程内依次运行六个原生阶段，导入前后分别为 **47/47**（缺可选样本时 SKIP）与 **70/70 PASS**。本次构建并安装复测的本地 APK 为 29,942,713 字节，SHA-256 `0c03a9c3d519298760eae59af8debcfe41a53a80c88d50e21710d2838dbdb680`。
 
 **尚未实现 / 当前限制：**
 
@@ -65,7 +66,8 @@ WinDroid 是独立设计、独立实现的用户态 NT 内核项目（[ADR-0002]
 | v0.3.0 | + `wnpe`：自制 ARM64 PE `hello.exe` 执行 | 47/47 |
 | v0.4.0 | + `wnrealntdll`：真实 `ntdll.dll` 979 桩改写与门控调用 | 65/65 |
 | v0.5.0 | + `wrealimage`：真实 `cmd.exe` 闭包静态加载校验 | 66/66 |
-| **v0.6.0** | + `wnrealinit`：真实 `cmd.exe` 在 App 域进程内运行 `ver` / `dir C:\` 并干净退出 | **70/70** |
+| v0.6.0 | + `wnrealinit`：真实 `cmd.exe` 在 App 域进程内运行 `ver` / `dir C:\` 并干净退出 | 70/70 |
+| **v0.7.0** | + `.wdimg` 精简镜像校验导入；清空后导入真实镜像自动重跑；损坏镜像拒绝且保留旧树 | **47/47（无镜像）→ 70/70（导入后）；损坏镜像被拒绝** |
 
 v0.6.0 分项：`wnprobe` 14 + `wnkernel` 20 + `wnpe` 13 + `wnrealntdll` 18 + `wrealimage` 1 + `wnrealinit` 4 = **70**。真实 `ntdll.dll`、`system32/` 或 Windows 目录树未提供时，对应可选阶段打印 `SKIP` 并以 0 退出，不计入 PASS 检查；只有提供相应文件后才会出现 70 项全通过。
 
@@ -76,19 +78,21 @@ flowchart TB
   subgraph APP["普通 Android App 进程（应用沙箱 UID，无 Root）"]
     UI["MainActivity · 运行与结果界面"]
     RUN["ProbeRunner · 六个原生阶段"]
+    IMP["ImageImporter · .wdimg 校验与原子替换"]
     subgraph WIN["同一 Linux 进程内的 ARM64 Windows 执行环境"]
       WK["NtKernel · svc/seccomp/SIGSYS 分派"]
       GM["GuestMemory · 宿主固定地址页后备"]
       RT["真实 ntdll + kernelbase + kernel32 + ucrtbase + cmd.exe"]
     end
   end
+  UI --> IMP -->|全部校验通过后写入| HOST
   UI --> RUN --> WIN
   RT -->|门控 svc| WK
   WK -->|同步页后备| GM
   WK -->|文件/区段/注册表/系统查询| HOST["宿主侧最小垫片：目录后端、NLS、资源、命令输出"]
 ```
 
-完整长期架构与约束见 [docs/architecture.md](docs/architecture.md)；当前运行路径、机制和限制见 [ADR-0008](docs/adr/0008-real-cmd-execution.md)。
+完整长期架构与约束见 [docs/architecture.md](docs/architecture.md)；当前运行路径、机制和限制见 [ADR-0008](docs/adr/0008-real-cmd-execution.md) 与精简镜像导入的 [ADR-0009](docs/adr/0009-slim-image-import.md)。
 
 ## 仓库内容
 
@@ -98,6 +102,7 @@ flowchart TB
 | `host/src/` | Linux/Android arm64 宿主探针：`wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll`、`wrealimage`、`wnrealinit`、`wrealinspect` |
 | `android/` | 免 Gradle 的探针 APK 构建脚本、Java 界面与六个原生阶段的打包 |
 | `tests/` | 154 项核心单元测试 |
+| `tools/windroid_image.py`、`tests/tools/` | 精简 Windows 镜像打包/校验/解包工具与 20 项 Python 单测（不包含任何微软二进制） |
 | `tools/guest-hello/` | 自制 ARM64 测试 PE 与真实 `ntdll` 门控调用 guest |
 | `docs/` | 架构、路线图、研究笔记、ADR、真机证据 |
 | `.github/workflows/` | CI 与 Android APK 的自动构建 |
@@ -110,6 +115,9 @@ flowchart TB
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+
+# 可选：镜像工具单测（只依赖 Python 3 标准库）
+python -m unittest discover -s tests/tools -p "test_*.py"
 ```
 
 CI 包含 Ubuntu GCC/Clang 与 Windows MSVC 单测、Android NDK `arm64-v8a` 交叉编译，以及 `ubuntu-24.04-arm` 上原生构建并运行宿主探针的 job（没有微软样本时相关探针 SKIP，CI 不下载任何微软二进制）。
@@ -133,6 +141,19 @@ GitHub Actions 的 `Android APK` workflow 也每次构建并上传 `windroid-pro
 
 也可以单独构建宿主 arm64 探针 `wnrealinit` 并运行其 `--help`；所有 `WN_*` 环境变量都是**可选研究诊断开关**，默认运行时不需要设置。原始报告由 App 写到私有目录 `files/probe-report.txt`。
 
+### 生成并导入精简 `.wdimg` 镜像（v0.7.0）
+
+`.wdimg` 只是工具定义的 ZIP 容器：第一项 `manifest.json` 描述 profile、架构、文件清单与 SHA-256，其余成员是允许的精确相对路径。打包工具不会下载 Windows，也不复制白名单之外的文件；生成物应留在你的本机，`.gitignore` 已排除 `*.wdimg` 与 `*.mui`。
+
+```sh
+# 输入目录需含 Windows/System32 下的 8 个 cmd-core 文件（见 docs/adr/0009-slim-image-import.md）
+python tools/windroid_image.py pack /path/to/user-owned/windows-root -o windroid-cmd-core.wdimg --profile cmd-core
+python tools/windroid_image.py verify windroid-cmd-core.wdimg
+python tools/windroid_image.py extract windroid-cmd-core.wdimg --output /path/to/empty-dir
+```
+
+把生成的 `.wdimg` 通过 `adb push windroid-cmd-core.wdimg /sdcard/Download/`（或任意本机文件位置）放到手机，然后在 App 点「导入精简 Windows 镜像（.wdimg）」，在系统文件选择器中选择它。工具在设备端逐文件校验并原子替换 `files/root/`；导入失败时显示原因并保留原目录。仅发行自备的合法 Windows 副本生成镜像；不要在公开 Issue 中上传微软二进制或镜像。
+
 ## 文档地图
 
 | 文档 | 内容 |
@@ -140,11 +161,11 @@ GitHub Actions 的 `Android APK` workflow 也每次构建并上传 `windroid-pro
 | [docs/architecture.md](docs/architecture.md) | 长期总架构契约、组件、约束与未决问题 |
 | [docs/vision.md](docs/vision.md) | 为什么做、与既有方案的关系、成功标准 |
 | [docs/roadmap.md](docs/roadmap.md) | M0–M6 里程碑、任务清单、退出标准 |
-| [docs/adr/](docs/adr/) | 架构决策记录（0001–0008） |
+| [docs/adr/](docs/adr/) | 架构决策记录（0001–0009） |
 | [docs/research/real-windows-images.md](docs/research/real-windows-images.md) | 真实 Windows Arm 镜像服务桩、API Set 与加载器研究 |
 | [host/README.md](host/README.md) | 各宿主探针/工具的构建、运行、机制、参数与限制 |
 | [android/README.md](android/README.md) | Android 探针 APK 的构建、六个阶段、目录放置与证据获取 |
-| [docs/evidence/README.md](docs/evidence/README.md) | 真机证据索引与 v0.6.0 复现方法 |
+| [docs/evidence/README.md](docs/evidence/README.md) | 真机证据索引与 v0.7.0/v0.6.0 复现方法 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 参与方式、开发环境、代码风格、DCO |
 | [SECURITY.md](SECURITY.md) | 威胁模型与漏洞报告 |
 
@@ -172,6 +193,6 @@ WinDroid **不是安全沙箱**。Windows 程序以 App 的 Linux UID 运行，�
 
 **WinDroid** is an independent open-source (AGPL-3.0) research project building a **user-mode Windows NT compatibility layer for ordinary ARM64 Android phones, without root or a VM**. A normal app process traps ARM64 guest `svc` instructions through seccomp/SIGSYS and dispatches them to WinDroid's portable C++20 NT kernel. Syscall numbers are discovered from user-supplied Windows `ntdll.dll` stubs, and those stubs are rewritten in memory into gated 16-byte stubs.
 
-**Status: v0.6.0 research prototype; the M2 real-device milestone is met.** The `windroid-core` test suite has **154 passing tests** (Linux GCC/Clang, Windows MSVC), and the Android probe APK (`dev.windroid.app`, v0.6.0, arm64-v8a, API 29+, debug-signed, built without Gradle) passed **70/70 checks in the app domain on a HONOR BKQ-AN00 (Android 17 / API 37)** on 2027-01-01. In stage 6 (`wnrealinit`), inside one ordinary app process, WinDroid initialized the real Microsoft user-mode loader path with user-supplied Windows 11 ARM64 build 26300 binaries (`ntdll`, `kernelbase`, `kernel32`, `ucrtbase`, `cmd.exe`, locale and MUI resources), ran real `cmd.exe /c ver` and `cmd.exe /c dir C:\` (1558 syscall events in one validated run; exit status 0), and verified the actual outputs `Microsoft Windows [Version 10.0.26300.0]` and a 437-byte C:\ directory listing. Evidence lives in [docs/evidence](docs/evidence/).
+**Status: v0.7.0 research prototype; the M2 real-device milestone remains met, and slim user-supplied image import is now verified on-device.** The `windroid-core` suite has **154 passing C++ tests**, plus **20 Python tooling tests**. In v0.7.0 (`dev.windroid.app`, versionCode 7, arm64-v8a, API 29+, debug-signed, built without Gradle), a clean HONOR BKQ-AN00 (Android 17 / API 37) first ran with no Windows image and passed **47/47** automated stage checks (image-dependent stages SKIP). A user-supplied **6,240,043-byte `cmd-core` `.wdimg`** (8 files, 17,012,408 raw bytes, from the user's own Windows 11 ARM64 build 26300 copy) was then selected through the system document picker. The app verified its manifest, sizes, per-file SHA-256 and ZIP CRCs, replaced `files/root/` only after all checks passed, and automatically ran all stages to **70/70 PASS** (`exit=0`, `elapsedMs=1416`). Stage 6 (`wnrealinit`) again executed real `cmd.exe /c ver` and `/c dir C:\` in-process and verified `Microsoft Windows [Version 10.0.26300.0]` and the 437-byte listing. A deliberately corrupted copy was rejected with `invalid entry CRC` and the previously installed tree stayed intact. Evidence lives in [docs/evidence](docs/evidence/); design and limits are in [ADR-0009](docs/adr/0009-slim-image-import.md).
 
-This is **not yet a general Windows runtime**: real execution is currently demonstrated for built-in `cmd.exe` commands through a controlled research harness and host-side shims; there is no interactive console, Win32 GUI, networking stack, registry service, multi-process session manager or broad application compatibility. Microsoft binaries are never included in the APK or repository; users supply their own legally obtained images.
+This is **not yet a general Windows runtime**: real execution is currently demonstrated for built-in `cmd.exe` commands through a controlled research harness and host-side shims; there is no interactive console, Win32 GUI, networking stack, registry service, multi-process session manager or broad application compatibility. The `.wdimg` importer accepts only the validated `windroid-image/1` `cmd-core`/ARM64 profile (8 exact paths), not arbitrary ISOs or other Windows programs/builds. Microsoft binaries are never included in the APK or repository; users pack and import their own legally obtained images.

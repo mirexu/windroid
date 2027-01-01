@@ -1,4 +1,4 @@
-# WinDroid Android 探针 APK（`dev.windroid.app` v0.6.0）
+# WinDroid Android 探针 APK（`dev.windroid.app` v0.7.0）
 
 这是一个**用于验证用户态 NT 内核与真实 Windows 用户态二进制执行路径**的可安装 Android 应用：它在普通 App 进程（应用 UID，无 root）里依次启动内置原生阶段，并在合并结果与界面显示每条断言：
 
@@ -9,16 +9,16 @@
 5. `wrealimage`（可选）：对用户自备真实 `cmd.exe` 导入闭包做 API Set、转发导出、基址重定位、IAT 静态加载校验，不执行微软代码（1 项）。
 6. `wnrealinit`（可选，v0.6.0 新增）：在**本 App 进程内**加载并执行用户自备真实 Windows 11 ARM64 `cmd.exe`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`、`ucrtbase.dll` 与 NLS/MUI 资源，经真实用户态加载器初始化后运行 `cmd.exe /c ver` 与 `cmd.exe /c dir C:\`，由 `NtKernel` 终止进程并校验真实输出（4 项）。
 
-**v0.6.0 真机结果（2027-01-01，HONOR BKQ-AN00 / Android 17 API 37 / arm64-v8a）**：六阶段 **70/70 PASS**（14+20+13+18+1+4，`exit=0`，`elapsedMs=1725`）。第六阶段真实 `cmd.exe` 输出 `Microsoft Windows [Version 10.0.26300.0]` 与 437 字节 `C:\` 目录列表（卷标 `WinDroid`）。报告见 [`docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。
+**v0.7.0 真机结果（2027-01-01，HONOR BKQ-AN00 / Android 17 API 37 / arm64-v8a）**：经系统文件选择器导入用户自备的 `cmd-core` `.wdimg` 后自动重跑，六阶段 **70/70 PASS**（14+20+13+18+1+4，`exit=0`，`elapsedMs=1416`）。第六阶段真实 `cmd.exe` 输出 `Microsoft Windows [Version 10.0.26300.0]` 与 437 字节 `C:\` 目录列表（卷标 `WinDroid`）。报告见 [`docs/evidence/windroid-image-import-v070-probe-report.txt`](../docs/evidence/windroid-image-import-v070-probe-report.txt)、[导入后界面](../docs/evidence/windroid-image-imported-v070-honor-bkq-an00.png)。清空样本后的导入前基线为 **47/47**（[截图](../docs/evidence/windroid-image-before-import-v070-honor-bkq-an00.png)）；v0.6.0 历史证据见[报告](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)与[终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。
 
-> **边界**：它仍是研究原型，不是通用 Windows 运行器。真实执行仅覆盖当前受控 `wnrealinit` 路径中的 `cmd.exe` 内置命令；没有交互式控制台、完整 Win32k/GUI、网络、音频、多进程会话与通用兼容层。**仓库、APK 与 CI 均不包含微软二进制**；可选阶段所需文件由用户自备、仅放在设备 App 私有目录，缺失时该阶段干净 `SKIP` 并以 0 退出。App 是 **debug 签名**，只适合开发/测试设备，不是正式发布包。设计与限制见 [ADR-0008](../docs/adr/0008-real-cmd-execution.md)。
+> **边界**：它仍是研究原型，不是通用 Windows 运行器。真实执行仅覆盖当前受控 `wnrealinit` 路径中的 `cmd.exe` 内置命令；没有交互式控制台、完整 Win32k/GUI、网络、音频、多进程会话与通用兼容层。v0.7.0 的 `.wdimg` 导入只接受固定 8 文件 `cmd-core` 配置，是受控精简文件导入，**不是**完整 WIM/ISO 展开或系统启动；完整镜像展开与启动链是后续路线。**仓库、APK 与 CI 均不包含微软二进制**；可选阶段所需文件由用户自备、仅放在设备 App 私有目录，缺失时该阶段干净 `SKIP` 并以 0 退出。App 是 **debug 签名**，只适合开发/测试设备，不是正式发布包。设计与限制见 [ADR-0008](../docs/adr/0008-real-cmd-execution.md) 与 [ADR-0009](../docs/adr/0009-slim-image-import.md)。
 
 ## 规格
 
 | 项目 | 值 |
 | --- | --- |
 | 包名 | `dev.windroid.app` |
-| 版本 | `versionCode 6` / `versionName 0.6.0` |
+| 版本 | `versionCode 7` / `versionName 0.7.0` |
 | minSdk / targetSdk | 29 / 34 |
 | ABI | `arm64-v8a` |
 | 原生探针 | `lib/arm64-v8a/libwnprobe_exec.so`、`libwnkernel_exec.so`、`libwnpe_exec.so`、`libwnrealntdll_exec.so`、`libwrealimage_exec.so`、`libwnrealinit_exec.so`；均 PIE、16 KiB PT_LOAD 对齐 |
@@ -32,6 +32,7 @@
 | `android/AndroidManifest.xml` | 单 Activity；`debuggable="true"`、`extractNativeLibs="true"`（释放原生探针并从 `nativeLibraryDir` 启动） |
 | `android/src/dev/windroid/app/MainActivity.java` | 纯 Java 界面：设备/系统信息卡、六阶段介绍、状态卡（`ALL PASS` / FAILED）、「重新运行探针」、终端日志区 |
 | `android/src/dev/windroid/app/ProbeRunner.java` | 在独立子进程以 `--app-domain` 依次运行六个原生探针，捕获输出并按 `[PASS]/[FAIL]/result:` 统计，合并报告写入 `files/probe-report.txt` |
+| `android/src/dev/windroid/app/ImageImporter.java` | v0.7.0 `.wdimg` 导入器：后台校验清单/ZIP 条目/大小/CRC/SHA-256，写 staging，成功后原子替换并保留备份以便失败恢复；无额外依赖 |
 | `android/build_apk.sh` | 一键 NDK 构建六原生库、编译 dex、打包、16 KiB 对齐、debug 签名 |
 | `host/src/wnrealinit.cpp` | v0.6.0 真机执行研究运行时：PEB/TEB/LDR、KnownDlls、页后备、NLS/MUI、真实加载器初始化、受控 `cmd.exe` 运行与验收 |
 | `.github/workflows/android-apk.yml` | 在 `ubuntu-latest` 构建 APK 并上传 artifact |
@@ -69,13 +70,23 @@ adb exec-out run-as dev.windroid.app cat files/probe-report.txt > probe-report.t
 adb logcat -s WinDroidProbe:I
 ```
 
-- 启动后自动依次运行六个阶段。没有微软样本时前三阶段 **47 项 PASS**；可选阶段缺失分别 SKIP。v0.6.0 配备完整用户样本时 **70 项 PASS**。界面显示 `App 版本 v0.6.0`、`ALL PASS`、检查数、退出码与耗时。
+- 启动后自动依次运行六个阶段。没有微软样本时前三阶段 **47 项 PASS**；可选阶段缺失分别 SKIP。v0.7.0 导入合格 `cmd-core` 镜像或手工放好所需文件时 **70 项 PASS**。界面显示 `App 版本 v0.7.0`、`ALL PASS`、检查数、退出码与耗时，以及“Windows 镜像 未导入/已就绪/失败”状态。
 - 状态判定要求每个已运行阶段 exit=0、至少一条检查、无 FAIL 且包含 `ALL PASS` 或 `result: PASS`；跳过阶段退出 0 且不计数。任一已运行阶段失败，合并 `result=FAIL`。第六阶段由 `NtKernel` 终止报告退出状态，单阶段超时 90 秒。
 - 若设备前次已装旧版，建议 `adb uninstall dev.windroid.app` 后重装，避免旧版本或旧原生库缓存。
 
 ### 可选输入文件（用户自备，不入库）
 
 `run-as` 无权直接读取 `/data/local/tmp` 下其他所有者的文件，需先 `adb push` 到 `/data/local/tmp/…` 再由 App 自己复制进私有目录；以下步骤在设备上执行，完成或测试后删除样本/临时副本。
+
+**v0.7.0 推荐入口：导入 `.wdimg`。** 在开发机用用户自备的 Windows ARM64 副本按 [`docs/adr/0009-slim-image-import.md`](../docs/adr/0009-slim-image-import.md) 的白名单生成镜像：
+
+```sh
+python tools/windroid_image.py pack /path/to/user-owned/windows-root -o windroid-cmd-core.wdimg --profile cmd-core
+python tools/windroid_image.py verify windroid-cmd-core.wdimg
+adb push windroid-cmd-core.wdimg /sdcard/Download/
+```
+
+在 App 点「导入精简 Windows 镜像（.wdimg）」，从系统文件选择器选择该文件。导入器只支持 `windroid-image/1`、ARM64、`cmd-core` 的精确 8 个路径，全部校验通过后替换 `files/root/` 并自动重跑探针。真机实测 6,240,043 字节镜像（8 文件，原始 17,012,408 字节）导入后 70/70；翻转 1 字节的副本报 `invalid entry CRC`，显示“原 files/root/ 未被替换”，旧镜像与旧报告保留。`tools/windroid_image.py` 只做本项目的精简 ZIP 容器，不解析 WIM/ESD/ISO，也不下载微软文件。导入后 `files/image-summary.txt` 记录 profile、文件数、原始字节数与导入时间。
 
 1. **第四阶段 `ntdll.dll`**：优先使用 `files/root/Windows/System32/ntdll.dll`，否则使用 `files/ntdll.dll`。最简单是先按第 3 步准备完整树；只测第四阶段也可这样放入旧路径：
 
@@ -120,7 +131,8 @@ App 进程继承 zygote 的 seccomp 过滤器：在 HONOR Android 17 上，未�
 
 索引见 [`docs/evidence/README.md`](../docs/evidence/README.md)。HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）App 域：
 
-- **v0.6.0**：**70/70**（14+20+13+18+1+4，exit=0，elapsedMs=1725）。第六阶段真实执行 `cmd.exe /c ver` 与 `/c dir C:\`，真实输出见[报告](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[第六阶段终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。样本由用户自备，不入库。
+- **v0.7.0**：清空样本后 **47/47**（无可用镜像，可选阶段 SKIP）；经真实 SAF 选择器导入用户自备 `cmd-core` `.wdimg`（6,240,043 字节）后 **70/70**（exit=0，elapsedMs=1416）；篡改镜像被 CRC 校验拒绝，原文件树与报告未变。证据见[导入后截图](../docs/evidence/windroid-image-imported-v070-honor-bkq-an00.png)、[拒绝损坏镜像截图](../docs/evidence/windroid-image-rejected-v070-honor-bkq-an00.png)、[报告](../docs/evidence/windroid-image-import-v070-probe-report.txt)。
+- **v0.6.0**：70/70（14+20+13+18+1+4，exit=0，elapsedMs=1725）。第六阶段真实执行 `cmd.exe /c ver` 与 `/c dir C:\`，真实输出见[报告](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[第六阶段终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。样本由用户自备，不入库。
 - **v0.5.0**：66/66，报告 [`app-domain-real-image-loader-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt)。
 - **v0.4.0**：65/65，报告 [`app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)。
 - **v0.3.0**：47/47，[报告](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt)、[截图](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。历史 v0.2.0（34/34）与 v0.1.x（14/14）也在 `docs/evidence/`。

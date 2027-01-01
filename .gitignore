@@ -43,9 +43,11 @@ __pycache__/
 *.iso
 *.esd
 *.wim
+*.wdimg
 *.vhd
 *.vhdx
 *.vmdk
+*.mui
 
 # Local logs
 *.log

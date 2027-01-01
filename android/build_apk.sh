@@ -173,7 +173,7 @@ rm -f "$RES_ZIP" "$BASE_APK"
     --manifest "$(native_path "$ROOT/android/AndroidManifest.xml")" \
     -I "$(native_path "$ANDROID_JAR")" \
     --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code 6 --version-name 0.6.0 \
+    --version-code 7 --version-name 0.7.0 \
     "$(native_path "$RES_ZIP")"
 
 # ---------------------------------------------------------------- assemble APK

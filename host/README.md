@@ -1,5 +1,7 @@
 # WinDroid 原生主机探针 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll`、`wnrealinit` 与静态/扫描工具 `wrealimage`、`wrealinspect`（`host/`）
 
+> **v0.7.0 补充（2027-01-01）**：本目录的原生探针没有改变（仍是六个可打包探针，核心 **154** 项单测）；新增的是仓库根目录 `tools/windroid_image.py`（仅 Python 标准库的 `.wdimg` 打包/校验/解包，20 项工具单测）和 Android `ImageImporter`。真机导入用户自备 `cmd-core` 精简镜像后仍得到 **70/70**、`ver`/`dir C:\` 真实输出不变，详见 [ADR-0009](../docs/adr/0009-slim-image-import.md) 与 [证据](../docs/evidence/README.md)。以下 §0f 与 v0.6.0 探针说明保留为该里程碑的详尽记录；`.wdimg` **不是**完整 WIM/ISO 展开，也不建立系统启动。
+
 `wnprobe` 是第一个 **AArch64 Linux / Android arm64-v8a 用户态程序**，用来在真实内核上端到端验证 WinDroid 的 guest 系统调用路径：
 
 ```

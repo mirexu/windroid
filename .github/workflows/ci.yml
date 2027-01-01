@@ -46,6 +46,16 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
+  image-tools:
+    name: image-tools (Python stdlib)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Test slim image tooling
+        run: python3 -m unittest discover -s tests/tools -p "test_*.py" -v
+
   android-arm64:
     name: android-arm64 (NDK cross-build)
     runs-on: ubuntu-latest
