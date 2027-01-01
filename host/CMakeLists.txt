@@ -1,5 +1,5 @@
-# WinDroid native host prototypes: wnprobe, wnkernel and wnpe (Linux arm64 /
-# Android arm64-v8a).
+# WinDroid host tools: portable wrealinspect and native prototypes wnprobe,
+# wnkernel and wnpe (Linux arm64 / Android arm64-v8a).
 #
 # The root CMakeLists.txt adds this directory on every platform. Both programs
 # are AArch64 Linux programs:
@@ -15,6 +15,18 @@
 # They are therefore built only when the target is AArch64 Linux or Android
 # arm64-v8a; everywhere else configuration succeeds, the targets are skipped
 # with a status message, and Windows MSVC / x86_64 host builds stay green.
+
+# Portable real-image inspector: reads a Windows ARM64 PE32+ file chosen by the
+# user and prints derived facts using only windroid_core. It never embeds or
+# downloads Microsoft images, so it is built on every host platform.
+add_executable(wrealinspect src/wrealinspect.cpp)
+target_link_libraries(wrealinspect PRIVATE windroid_core)
+target_compile_features(wrealinspect PRIVATE cxx_std_20)
+if (MSVC)
+    target_compile_options(wrealinspect PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(wrealinspect PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if (ANDROID)
     if (NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")

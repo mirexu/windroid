@@ -1,0 +1,45 @@
+﻿file=D:\windroid-iso-work\win\Windows\System32\ntdll.dll
+size=4359168
+pe_image=ok machine=0xaa64 image_base=0x180000000 sections=18 named_exports=2509
+service_stubs=979 unique_ssn=489 aligned_16=979 returning=979 zero_padded=979
+forwarders=0 non_stubs=1530 max_slot_size=16
+ssn_range=0x0..0x1e8
+loader=ok sections=18 imports=0 dll=1 size_of_image=0x437000 entry_rva=0x0 has_relocations=1 dynamic_base=1
+layout=ok bytes=4419584
+
+file=D:\windroid-iso-work\win\Windows\System32\win32u.dll
+size=383000
+pe_image=ok machine=0xaa64 image_base=0x180000000 sections=8 named_exports=1552
+service_stubs=1499 unique_ssn=1499 aligned_16=1499 returning=1499 zero_padded=1499
+forwarders=0 non_stubs=53 max_slot_size=16
+ssn_range=0x1000..0x15da
+loader=ok sections=8 imports=1 dll=1 size_of_image=0x61000 entry_rva=0x0 has_relocations=1 dynamic_base=1
+layout=ok bytes=397312
+
+file=D:\windroid-iso-work\win\Windows\System32\kernel32.dll
+size=1472296
+pe_image=ok machine=0xaa64 image_base=0x180000000 sections=11 named_exports=1691
+service_stubs=0 unique_ssn=0 aligned_16=0 returning=0 zero_padded=0
+forwarders=207 non_stubs=1484 max_slot_size=16
+ssn_range=none
+loader=ok sections=11 imports=1023 dll=1 size_of_image=0x16b000 entry_rva=0x70a0 has_relocations=1 dynamic_base=1
+layout=ok bytes=1486848
+
+file=D:\windroid-iso-work\win\Windows\System32\KernelBase.dll
+size=7185240
+pe_image=ok machine=0xaa64 image_base=0x180000000 sections=10 named_exports=2033
+service_stubs=0 unique_ssn=0 aligned_16=0 returning=0 zero_padded=0
+forwarders=102 non_stubs=1931 max_slot_size=16
+ssn_range=none
+loader=ok sections=10 imports=749 dll=1 size_of_image=0x6e0000 entry_rva=0xc040 has_relocations=1 dynamic_base=1
+layout=ok bytes=7208960
+
+file=D:\windroid-iso-work\win\Windows\System32\cmd.exe
+size=549888
+pe_image=ok machine=0xaa64 image_base=0x140000000 sections=10 named_exports=0
+service_stubs=0 unique_ssn=0 aligned_16=0 returning=0 zero_padded=0
+forwarders=0 non_stubs=0 max_slot_size=16
+ssn_range=none
+loader=ok sections=10 imports=282 dll=0 size_of_image=0xc4000 entry_rva=0x9580 has_relocations=1 dynamic_base=1
+layout=ok bytes=802816
+

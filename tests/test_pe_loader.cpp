@@ -411,3 +411,26 @@ WD_TEST(pe_loader_accepts_synthetic_service_dll_layout) {
     }
     WD_CHECK(!synthetic_export_rva(*ntdll, "NtDoesNotExist").has_value());
 }
+
+WD_TEST(pe_loader_accepts_zero_entry_point_only_for_dlls) {
+    // Mirrors real ntdll.dll/win32u.dll (IMAGE_FILE_DLL, AddressOfEntryPoint 0).
+    auto dll = hello_bytes();
+    put16(dll, 0x7C + 18, 0x2022u);     // EXECUTABLE_IMAGE | DLL | LARGE_ADDRESS_AWARE
+    put32(dll, 0x90 + 16, 0u);          // AddressOfEntryPoint = 0
+    PeLoadError error = PeLoadError::None;
+    const auto image = PeExecutable::parse(dll, &error);
+    WD_CHECK(image.has_value());
+    WD_CHECK(error == PeLoadError::None);
+    if (image) {
+        WD_CHECK(image->is_dll());
+        WD_CHECK_EQ(image->entry_point_rva(), std::uint32_t{0});
+    }
+
+    // A non-DLL executable without an entry point is still rejected.
+    auto exe = hello_bytes();
+    put16(exe, 0x7C + 18, 0x0022u);
+    put32(exe, 0x90 + 16, 0u);
+    error = PeLoadError::None;
+    WD_CHECK(!PeExecutable::parse(exe, &error).has_value());
+    WD_CHECK(error == PeLoadError::InvalidEntryPoint);
+}

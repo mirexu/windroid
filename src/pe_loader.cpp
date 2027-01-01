@@ -104,7 +104,7 @@ std::string_view to_string(PeLoadError error) noexcept {
         case PeLoadError::SectionOutOfBounds:
             return "section outside the image";
         case PeLoadError::InvalidEntryPoint:
-            return "entry point is not inside an executable section";
+            return "entry point is not inside an executable section (zero is allowed only for DLLs)";
         case PeLoadError::BadImportTable:
             return "bad import table";
         case PeLoadError::BadImportName:
@@ -391,22 +391,27 @@ std::optional<PeExecutable> PeExecutable::parse(std::span<const std::byte> bytes
         image.sections_.push_back(std::move(section));
     }
 
-    // The entry point must land in an executable, file-backed section.
-    const PeLoadSection* entry_section = nullptr;
-    for (const PeLoadSection& section : image.sections_) {
-        const std::uint64_t start = section.virtual_address;
-        const std::uint64_t end = start + std::max(section.virtual_size, section.raw_size);
-        if (static_cast<std::uint64_t>(entry_point) >= start &&
-            static_cast<std::uint64_t>(entry_point) < end) {
-            entry_section = &section;
-            break;
+    // The entry point must land in an executable, file-backed section. A DLL
+    // may instead have AddressOfEntryPoint == 0 (no DllMain): real ntdll.dll
+    // and win32u.dll from Windows 11 ARM64 build 26300 both use zero here.
+    const bool zero_entry_dll = entry_point == 0 && (characteristics & kFileDll) != 0;
+    if (!zero_entry_dll) {
+        const PeLoadSection* entry_section = nullptr;
+        for (const PeLoadSection& section : image.sections_) {
+            const std::uint64_t start = section.virtual_address;
+            const std::uint64_t end = start + std::max(section.virtual_size, section.raw_size);
+            if (static_cast<std::uint64_t>(entry_point) >= start &&
+                static_cast<std::uint64_t>(entry_point) < end) {
+                entry_section = &section;
+                break;
+            }
         }
-    }
-    if (entry_section == nullptr ||
-        (entry_section->characteristics & kSectionExecute) == 0 ||
-        (static_cast<std::uint64_t>(entry_point) - entry_section->virtual_address) >=
-            entry_section->raw_size) {
-        return fail(PeLoadError::InvalidEntryPoint);
+        if (entry_section == nullptr ||
+            (entry_section->characteristics & kSectionExecute) == 0 ||
+            (static_cast<std::uint64_t>(entry_point) - entry_section->virtual_address) >=
+                entry_section->raw_size) {
+            return fail(PeLoadError::InvalidEntryPoint);
+        }
     }
 
     // ---- Import directory ---------------------------------------------------

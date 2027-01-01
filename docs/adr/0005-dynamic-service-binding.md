@@ -39,3 +39,9 @@ NtSomeService:
 - 启动时必须能读取/映射 `ntdll` 与 `win32u`；绑定失败要给出明确错误。
 - `SVC` 立即数只有 16 位；解析器按 16 位解析服务号，不假设固定上限，是否与 win32k 区段冲突由服务表冲突规则处理。
 - 若未来发现某些桩不是入口即 `SVC`（例如新 build 加入 `BTI` 等前置指令），必须先以真实样本验证并在新 ADR/RFC 中扩展解码器，而不是猜测放宽。
+
+## 2027-01-01 真实镜像验证补充
+
+- 用 Windows 11 ARM64 26300.9457 样本（用户本机提供、不入库）扫描：`ntdll.dll` 有 979 个命名服务桩（489 个唯一 SSN，范围 `0x0..0x1e8`；`Nt*`/`Zw*` 与 `RtlGetNativeSystemInformation` 共享编号），`win32u.dll` 有 1499 个服务桩（1499 个唯一 SSN，范围 `0x1000..0x15da`）。全部 16 字节对齐，入口即 `svc #imm16`，第二条指令 `ret`，后 8 字节零填充。详见 [研究笔记：真实 Windows 镜像验证](../research/real-windows-images.md) 与 `wrealinspect` 证据。
+- `win32u` 与 `ntdll` 的 SSN 在样本中区间不重叠；但两者共用一个 `SyscallTable` 的前提仍需在更多 build 上复核，并在跨区间冲突时保留显式报错规则。
+- 真实桩不写 `x8`；当前 Android 原型用“guest 先设 `x8=18`，seccomp 只 TRAP 18”的方式进入用户态处理器，只适用于自制门控桩。把原版 `ntdll` 直接映射运行需要新的拦截设计（加载期门控槽位重写为候选方向），需另立 ADR/RFC 并在真机验证；本 ADR 中“`svc` 立即数取服务号”的绑定规则不变。

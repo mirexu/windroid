@@ -88,15 +88,17 @@ flowchart TB
 - 冲突即失败并记录：同一名字映射到不同 SSN、或同一 SSN 被两个不同名字占用，说明镜像与处理器注册表不匹配，宁可不绑定也不静默覆盖。
 - 处理器只按名字注册（如 `NtAllocateVirtualMemory`），因此适配新的 Windows build 不需要改处理器的数字编号。首批处理器清单见 [roadmap](roadmap.md)。
 - 当前代码：[include/windroid/pe_image.hpp](../include/windroid/pe_image.hpp)、[arm64.hpp](../include/windroid/arm64.hpp)、[syscall_table.hpp](../include/windroid/syscall_table.hpp)，测试在 [tests/](../tests/)。
+- **真实镜像验证（2027-01-01，build 26300.9457，单一样本、样本不入库）**：`ntdll.dll` 有 979 个命名服务桩 / 489 个唯一 SSN（`0x0..0x1e8`，`Nt*`/`Zw*` 共享），`win32u.dll` 有 1499 个服务桩 / 1499 个唯一 SSN（`0x1000..0x15da`，与 ntdll 不重叠）；全部 16 字节对齐、入口即 `svc #imm16`、随后 `ret` 与 8 字节零填充；`kernel32`/`KernelBase` 没有服务桩，`cmd.exe` 无导出。`scan_service_stubs` 与便携工具 `wrealinspect` 可在任意宿主平台复核，详见 [真实镜像验证](research/real-windows-images.md)。
 
 ### 5.2 陷入、分派与返回
 
 1. 进程启动早期安装 seccomp-BPF 过滤器：仅允许 `wnkernel`/libc 自身代码段的 `svc` 走正常路径；来自 guest 映像地址范围的 `svc` 一律触发 `SIGSYS`（具体判定方式需在 M1 真机原型验证，见 RFC-0001）。
+   - **当前真机原型（v0.3.0）的折中**：guest 在调用门控桩前先设 `x8=18`，进程 seccomp 只 TRAP Linux syscall 18，`SIGSYS` 处理器再从指令立即数取 SSN 并交给 `NtKernel`。这验证了 seccomp/SIGSYS 链路与内核服务，但 seccomp-BPF 不能检查 PC 或 `SVC` 立即数；真实 Windows 服务桩不设置 `x8`（真实镜像扫描已确认），原版 `ntdll` 的拦截方案仍待新的 ADR/RFC 与真机实验。
 2. 信号处理函数运行在专用备用栈（`sigaltstack`）上：从 `ucontext` 读取 guest 现场，构造 `SyscallCall`（寄存器参数 + 结果槽）。
 3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
 4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
 - 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
-- **当前实现进度**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及 `NtKernel`（`include/windroid/nt_kernel.hpp`，按名字注册 26 个内置处理器：6 个内存/查询、10 个同步对象、4 个区段、6 个文件服务，并统一路由 `NtClose`）。两个宿主探针已在 Linux arm64 CI 与 Android 真机 App 域验证：`host/wnprobe` 走通 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext` ↔ `TrapFrame` → `SvcTrap`；`host/wnkernel` 在当前进程自装只 TRAP Linux syscall 18 的 seccomp 过滤器与备用信号栈，经同一 SIGSYS 链路把真实 SIGSYS 帧（`x0..x7` 与 `sp`）交给 `NtKernel::dispatch`，完成 13 个 PE 导出服务的绑定与 21 次 guest `svc` 的陷阱、分派、恢复（HONOR BKQ-AN00 Android 17 / API 37，34/34 检查通过，详见 [evidence](evidence/) 与 [host/README.md](../host/README.md)）。**尚未实现**：面向真实 guest 的完整 seccomp 规则、真实后备存储、PEB/TEB 与在设备上运行真实 PE（`wnkernel` 目前绑定的是合成 PE 镜像）。
+- **当前实现进度**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及 `NtKernel`（`include/windroid/nt_kernel.hpp`，按名字注册 26 个内置处理器：6 个内存/查询、10 个同步对象、4 个区段、6 个文件服务，并统一路由 `NtClose`）。两个宿主探针已在 Linux arm64 CI 与 Android 真机 App 域验证：`host/wnprobe` 走通 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext` ↔ `TrapFrame` → `SvcTrap`；`host/wnkernel` 在当前进程自装只 TRAP Linux syscall 18 的 seccomp 过滤器与备用信号栈，经同一 SIGSYS 链路把真实 SIGSYS 帧（`x0..x7` 与 `sp`）交给 `NtKernel::dispatch`，完成 13 个 PE 导出服务的绑定与 21 次 guest `svc` 的陷阱、分派、恢复（HONOR BKQ-AN00 Android 17 / API 37；另有 `host/wnpe` 加载并进入自制 `hello.exe` 的 13 项检查，三阶段 App 域合计 47/47，详见 [evidence](evidence/) 与 [host/README.md](../host/README.md)）。**尚未实现**：面向真实 guest 的完整 seccomp 规则、真实 Windows 服务桩的拦截方案、真实后备存储、PEB/TEB 与在设备上运行真实 PE（`wnkernel`/`wnpe` 目前绑定的是合成 PE 镜像）。
 
 ### 5.3 进程创建
 
