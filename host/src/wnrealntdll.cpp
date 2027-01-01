@@ -556,7 +556,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(entry_address),
                 static_cast<unsigned long long>(*ntdll_base));
 
-    std::int64_t guest_return = 0;
+    volatile std::int64_t guest_return = 0;
     const int jumped = sigsetjmp(g_exit_env, 1);
     if (jumped == 0) {
         guest_return = entry();
