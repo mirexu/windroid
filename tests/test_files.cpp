@@ -2736,7 +2736,7 @@ WD_TEST(files_host_backend_directories_and_metadata) {
     }
     // Read on a directory handle is an invalid device request; write is denied
     // first because this handle was not opened for write access.
-    char char_buffer[4] = {};
+    char char_buffer[16] = {};
     std::int64_t offset_zero = 0;
     st = h.read(dir_handle, char_buffer, 1, &offset_zero);
     check_result(h, st, windroid::kStatusInvalidDeviceRequest, 0);
