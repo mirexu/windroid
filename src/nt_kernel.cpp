@@ -83,13 +83,26 @@ bool write_guest_bytes(std::uint64_t address, const void* data, std::size_t size
 NtKernel::NtKernel(const NtKernelOptions& options)
     : syscalls_(),
       address_space_(options.address_space),
+      sync_services_(),
+      section_services_(address_space_, options.section_services),
+      file_services_(file_services_options()),
       trap_(syscalls_, options.trace_sink, options.trace_user_data) {
     register_builtin_handlers();
+}
+
+NtFileServices::Options NtKernel::file_services_options() noexcept {
+    NtFileServices::Options options;
+    options.first_handle = kFileHandleBase;
+    return options;
 }
 
 void NtKernel::register_builtin_handlers() {
     // Registered strictly by export name; service numbers come from the
     // target image via SyscallTable::bind_image.
+    // The kernel-wide NtClose is registered first; the service families skip
+    // names that are already present, so every handle kind is closed through
+    // handle_close().
+    (void)syscalls_.register_handler("NtClose", &NtKernel::handle_close);
     (void)syscalls_.register_handler("NtTerminateProcess", &NtKernel::handle_terminate_process);
     (void)syscalls_.register_handler("NtAllocateVirtualMemory",
                                      &NtKernel::handle_allocate_virtual_memory);
@@ -100,14 +113,56 @@ void NtKernel::register_builtin_handlers() {
                                      &NtKernel::handle_query_virtual_memory);
     (void)syscalls_.register_handler("NtQuerySystemInformation",
                                      &NtKernel::handle_query_system_information);
+    (void)sync_services_.register_handlers(syscalls_);
+    section_services_.register_handlers(syscalls_);
+    (void)file_services_.register_handlers(syscalls_);
 }
 
 TrapOutcome NtKernel::dispatch(TrapFrame& frame, std::uint32_t instruction) noexcept {
     NtKernel* const previous = g_current_kernel;
     g_current_kernel = this;
-    const TrapOutcome outcome = trap_.dispatch(frame, instruction);
+    SyncServices::Activation sync_activation(sync_services_);
+    NtFileServices::Activation file_activation(file_services_);
+    const NtFileServices::ExtendedArgumentReader saved_reader =
+        file_services_.extended_argument_reader();
+    void* const saved_reader_context = file_services_.extended_argument_reader_context();
+    file_services_.set_extended_argument_reader(&read_guest_stack_argument, &frame.sp);
+    TrapOutcome outcome{};
+    {
+        auto section_binding = section_services_.bind(frame.sp);
+        outcome = trap_.dispatch(frame, instruction);
+    }
+    file_services_.set_extended_argument_reader(saved_reader, saved_reader_context);
     g_current_kernel = previous;
     return outcome;
+}
+
+std::uint64_t NtKernel::handle_close(SyscallCall& call) noexcept {
+    NtKernel* const kernel = g_current_kernel;
+    if (kernel == nullptr) {
+        return kStatusNotImplemented;
+    }
+    const std::uint64_t raw = call.arguments[0];
+
+    // Synchronization objects: small 4-aligned handles owned by ObjectManager.
+    ObjectManager::Handle sync_handle = 0;
+    if (ObjectManager::decode_handle(raw, sync_handle) &&
+        kernel->sync_services_.objects().is_open(sync_handle)) {
+        return kernel->sync_services_.objects().close(sync_handle) ? kStatusSuccess
+                                                                   : kStatusInvalidHandle;
+    }
+
+    // Sections: handles allocated by SectionManager (>= kSectionHandleBase).
+    SectionInfo section_info;
+    if (kernel->section_services_.manager().query_section(raw, section_info) == kStatusSuccess) {
+        return kernel->section_services_.manager().close_handle(raw);
+    }
+
+    // Files: handles allocated by NtFileServices (>= kFileHandleBase).
+    if (kernel->file_services_.handle_is_open(raw)) {
+        return kernel->file_services_.nt_close(call);
+    }
+    return kStatusInvalidHandle;
 }
 
 std::uint64_t NtKernel::handle_terminate_process(SyscallCall& call) noexcept {

@@ -1,11 +1,12 @@
 // User-mode AddressSpace: a pure bookkeeping model of Windows virtual memory.
 //
-// This is the M1 memory model: it tracks which ranges are reserved, committed
-// or free, with their protection attributes. It does NOT map host memory,
-// touch page tables or translate protections to mprotect; a later milestone
-// adds a real backing store behind this interface (see
-// docs/research/memory-model.md). Keeping the logic pure makes every rule
-// unit-testable on any host.
+// This is the M1/M2 memory model: it tracks which ranges are reserved,
+// committed or free, with their protection attributes, and it records section
+// views as committed allocations of type MEM_MAPPED or MEM_IMAGE (see map()).
+// It does NOT map host memory, touch page tables or translate protections to
+// mprotect; the section backing bytes live in SectionManager, which owns the
+// view table (see section_manager.hpp). Keeping the logic pure makes every
+// rule unit-testable on any host.
 //
 // Semantics follow the documented NtAllocateVirtualMemory,
 // NtFreeVirtualMemory, NtProtectVirtualMemory and NtQueryVirtualMemory
@@ -115,10 +116,15 @@ public:
     //   MEM_RELEASE: *size must be 0 and *base must equal an allocation base;
     //     the whole allocation (all its regions) is removed. Returns
     //     FREE_VM_NOT_AT_BASE otherwise. On success *base is unchanged, *size 0.
+    //     Mapped views (MEM_MAPPED/MEM_IMAGE) are not private allocations:
+    //     MEM_RELEASE on one yields FREE_VM_NOT_AT_BASE. Unmap them with
+    //     unmap()/SectionManager::unmap_view() instead.
     //   MEM_DECOMMIT: *base rounded down to page_size, *size rounded up. Every
     //     page must belong to an allocation (reserved or committed); committed
     //     pages become reserved with PAGE_NOACCESS, reserved pages are
-    //     unchanged. Free gaps yield MEMORY_NOT_ALLOCATED.
+    //     unchanged. Free gaps yield MEMORY_NOT_ALLOCATED. A range intersecting
+    //     a mapped view yields NOT_SUPPORTED: views in this model stay wholly
+    //     committed until unmapped.
     //   Other values of free_type yield INVALID_PARAMETER.
     std::uint32_t free(std::uint64_t* base, std::uint64_t* size, std::uint32_t free_type);
 
@@ -129,6 +135,11 @@ public:
     //   PAGE_* value (base protection bits plus optional GUARD/NOCACHE/
     //   WRITECOMBINE). *base rounded down to page_size, *size rounded up to
     //   page_size. *old_protection receives the protection of the first page.
+    //   A range intersecting a mapped view yields NOT_SUPPORTED: SectionManager
+    //   owns a view's protection (validated against the section's maximum
+    //   protection), so it must not be changed behind its back.
+    //   NtProtectVirtualMemory therefore rejects mapped views in this
+    //   milestone.
     std::uint32_t protect(std::uint64_t* base, std::uint64_t* size,
                           std::uint32_t new_protection, std::uint32_t* old_protection);
 
@@ -138,6 +149,34 @@ public:
     //   is free and the other fields are zero. Returns INVALID_ADDRESS when
     //   address >= limit_address or the configuration is invalid.
     std::uint32_t query(std::uint64_t address, MemoryInfo& info) const noexcept;
+
+    // --- Section views (M2) ---
+    //
+    // map() installs a section view as one committed allocation of `type`
+    // (MEM_MAPPED or MEM_IMAGE). The allocation_base is the view base and
+    // allocation_protection is the view's effective protection. It is the
+    // bookkeeping half of NtMapViewOfSection; SectionManager calls it after it
+    // has validated the section handle, offset, size and protection, and keeps
+    // the authoritative view table (base -> section, offset, private pages).
+    //   *base == 0: lowest free gap at or above minimum_address aligned to
+    //     allocation_granularity is used.
+    //   *base != 0: the view is placed exactly at *base; *base must be
+    //     allocation_granularity aligned (INVALID_PARAMETER otherwise) and must
+    //     not overlap any existing region (CONFLICTING_ADDRESSES).
+    //   *size is rounded up to page_size; zero or overflowing size yields
+    //     INVALID_PARAMETER.
+    //   protection must be a valid PAGE_* value, type must be MEM_MAPPED or
+    //     MEM_IMAGE. On failure nothing is recorded.
+    //   On success *base and *size hold the rounded values.
+    std::uint32_t map(std::uint64_t* base, std::uint64_t* size,
+                      std::uint32_t protection, std::uint32_t type);
+
+    // unmap() removes the mapped allocation whose base equals `base` (all its
+    // regions) and re-exposes the address range as free. Returns SUCCESS, or
+    // FREE_VM_NOT_AT_BASE when `base` is not the base of a mapped allocation.
+    // SectionManager::unmap_view() resolves any address inside a view to its
+    // base and holds the authoritative view table.
+    std::uint32_t unmap(std::uint64_t base);
 
     std::size_t region_count() const noexcept { return regions_.size(); }
     const std::vector<MemoryRegion>& regions() const noexcept { return regions_; }

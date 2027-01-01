@@ -1,7 +1,7 @@
 # 路线图（Roadmap）
 
 > 文档不承诺日历日期；每个里程碑用**可复现的退出标准**定义“完成”。
-> 当前阶段：**M0 进行中 / M1 宿主核心已起步**——仓库已建立，架构与 ADR 已落地，核心模块第一批代码（PE 导出表、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 首批处理器）带 40 个宿主单元测试；Android 壳、seccomp/SIGSYS 集成与真机演示尚未开始。
+> 当前阶段：**M0/M1 进行中，M2 核心服务已在宿主侧落地**——仓库已建立，架构与 ADR 已落地，`windroid_core` 已包含 PE 导出表、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 与对象/句柄、等待同步、区段、文件等服务族（26 个按名字注册的内置处理器，110 个宿主单元测试）；`host/wnprobe` 的原型代码已编译通过 NDK 交叉编译检查，Linux arm64 原生运行由 CI 验证。Android 壳、真机上的 seccomp/SIGSYS 集成与 PE 执行仍未完成。
 > 状态标记：`[x]` 已完成 · `[~]` 进行中 · `[ ]` 未开始 · `?` 待真机验证。
 
 ## M0 · 架构与基石（当前）
@@ -23,7 +23,7 @@
 
 目标：在真实 ARM64 手机上演示“guest 执行 `svc` → 用户态内核应答”。
 
-> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 首批 6 个处理器，以及 40 个通过中的单元测试；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。**尚未开始**：seccomp 与 `SIGSYS` 宿主接入、备用信号栈与 `ucontext_t` 映射、真实后备存储、在设备上运行 PE。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)。
+> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 内置的 6 个内存处理器以及 110 个宿主单元测试；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。宿主原型 `host/wnprobe`（raw `svc` + seccomp `SECCOMP_RET_TRAP` + `SIGSYS` 处理器 + `ucontext` ↔ `TrapFrame` 映射）已实现并完成 NDK 交叉编译；CI 新增 Linux arm64 原生构建并运行 `wnprobe` 的 job（结果以 Actions 为准）。**尚未完成**：Android App 内的 seccomp 接入、备用信号栈、真实后备存储、在设备上运行 PE。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)。
 
 - [ ] seccomp 规则原型：guest `svc` 触发 `SIGSYS`，`wnkernel` 自身 `svc` 正常放行（RFC-0001）
 - [~] 寄存器现场保存/恢复：可移植 `TrapFrame` 结构已实现；备用信号栈、`SIGSYS` 处理与 `ucontext_t` 映射、`SyscallCall` 装配待在 Android 宿主层实现
@@ -39,12 +39,13 @@
 
 目标：让**原版微软 `ntdll` + `cmd.exe`** 跑起来。
 
+- 宿主侧进度（M2）：对象/句柄管理器、等待与同步服务、区段与视图映射、文件服务（内存后端 + 宿主目录后端）已实现并通过 110 个宿主单元测试；`NtKernel` 通过 `NtClose` 统一关闭三个服务族的句柄，文件扩展参数（CreateOptions/Ea）经 guest 栈读取。它们还不是完整的 Windows 兼容层，离 `cmd.exe` 可运行仍有下述工作。
 - [ ] 映射原版 `ntdll.dll` 与 `cmd.exe`，构造 PEB/TEB/`KUSER_SHARED_DATA`（按固定目标 build）
 - [ ] 进入 `LdrInitializeThunk`，让微软加载器完成 DLL 解析与初始化
-- [ ] 文件服务首批：`NtCreateFile`/`NtOpenFile`/`NtReadFile`/`NtWriteFile`/`NtQueryInformationFile`/`NtQueryDirectoryFile`
-- [ ] 等待与同步：`NtCreateEvent`/`NtSetEvent`/`NtWaitForSingleObject`、`NtCreateMutant`、`NtCreateSemaphore`
+- [x] 文件服务首批（宿主核心已实现）：`NtCreateFile`/`NtOpenFile`/`NtReadFile`/`NtWriteFile`/`NtQueryInformationFile`/`NtQueryDirectoryFile` + `NtClose`
+- [x] 等待与同步（宿主核心已实现）：`NtCreateEvent`/`NtSetEvent`/`NtResetEvent`/`NtPulseEvent`/`NtWaitForSingleObject`、`NtCreateMutant`/`NtReleaseMutant`、`NtCreateSemaphore`/`NtReleaseSemaphore`
 - [ ] 进程/线程：`NtCreateThreadEx`、`NtCreateProcessEx`（fork 服务器最小版）、`NtTerminateProcess`、线程退出
-- [ ] 区段与映射：`NtCreateSection`/`NtMapViewOfSection`/`NtUnmapViewOfSection`
+- [x] 区段与映射（宿主核心已实现）：`NtCreateSection`/`NtOpenSection`/`NtMapViewOfSection`/`NtUnmapViewOfSection`（匿名/页文件区段与文件区段；真实后备存储仍为下一步）
 - [ ] 控制台/CSR 最小路径，使 `cmd.exe` 输出可见（经调试通道或 Android 视图）
 
 **退出标准**：原版 `cmd.exe` 在真实手机上启动，执行 `ver`、`dir C:\`，正常退出；`ntdll` 初始化不报未处理异常。

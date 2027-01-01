@@ -1,0 +1,44 @@
+# WinDroid native host prototypes: wnprobe (Linux arm64 / Android arm64-v8a).
+#
+# The root CMakeLists.txt adds this directory on every platform. wnprobe is an
+# AArch64 Linux program: it executes raw `svc` instructions and maps an arm64
+# signal ucontext onto windroid::TrapFrame. It is therefore built only when
+# the target is AArch64 Linux or Android arm64-v8a; everywhere else
+# configuration succeeds, the target is skipped with a status message, and
+# Windows MSVC / x86_64 host builds stay green.
+
+if (ANDROID)
+    if (NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        message(STATUS "WinDroid wnprobe: skipped (Android ABI '${CMAKE_ANDROID_ARCH_ABI}' is not arm64-v8a)")
+        return()
+    endif()
+elseif (NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"))
+    message(STATUS "WinDroid wnprobe: skipped (requires AArch64 Linux or Android arm64-v8a; current target is '${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}')")
+    return()
+endif()
+
+add_executable(wnprobe
+    src/wnprobe.cpp
+    src/seccomp_filter.cpp
+    src/ucontext_bridge.cpp
+    src/sigsys_dispatch.cpp
+    src/probe_services.cpp
+)
+
+# Reuses the portable core (SyscallTable, SvcTrap, TrapFrame, PE reader).
+target_link_libraries(wnprobe PRIVATE windroid_core)
+
+# tests/ is needed only for the header-only tests/pe_fixture.hpp that builds
+# the synthetic ntdll.dll service image; no test source is compiled here.
+target_include_directories(wnprobe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests
+)
+
+target_compile_features(wnprobe PRIVATE cxx_std_20)
+
+# Same warning set as windroid_core; CI additionally passes -Werror.
+target_compile_options(wnprobe PRIVATE -Wall -Wextra -Wpedantic -fPIE)
+# PIE executable: Android arm64 requires it, and Linux gets the same layout so
+# the probe exercises identical position-independent code on both targets.
+target_link_options(wnprobe PRIVATE -pie)

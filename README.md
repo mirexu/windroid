@@ -7,12 +7,17 @@
 [![CI](https://github.com/mirexu/windroid/actions/workflows/ci.yml/badge.svg)](https://github.com/mirexu/windroid/actions/workflows/ci.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Stage: pre-alpha](https://img.shields.io/badge/stage-pre--alpha-orange.svg)](docs/roadmap.md)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C.svg)](https://en.cppreference.com/w/cpp/20)
+[![Platform: Android / Windows ARM64](https://img.shields.io/badge/platform-Android%20%7C%20Windows%20ARM64-3DDC84.svg)](docs/architecture.md)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+[![Discussions](https://img.shields.io/badge/Discussions-join-blue.svg)](https://github.com/mirexu/windroid/discussions)
+[![GitHub stars](https://img.shields.io/github/stars/mirexu/windroid?style=social)](https://github.com/mirexu/windroid/stargazers)
 
-[架构设计](docs/architecture.md) · [路线图](docs/roadmap.md) · [参与贡献](CONTRIBUTING.md) · [Discussions](https://github.com/mirexu/windroid/discussions) · [Issues](https://github.com/mirexu/windroid/issues)
+[架构设计](docs/architecture.md) · [路线图](docs/roadmap.md) · [参与贡献](CONTRIBUTING.md) · [Discussions](https://github.com/mirexu/windroid/discussions) · [公告帖](https://github.com/mirexu/windroid/discussions/10) · [Issues](https://github.com/mirexu/windroid/issues)
 
 </div>
 
-> **项目状态：pre-alpha（架构 + 宿主内核原型）。** 目前仓库里是架构文档、决策记录、社区规范和**可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表、地址空间模型、trap 分派与首批 NT 处理器，40 个宿主单元测试在 CI 通过；含 Android NDK `arm64-v8a` 交叉编译检查），**还没有 APK，也尚未在真机上运行任何 PE**。
+> **项目状态：pre-alpha（架构 + 宿主内核原型）。** 目前仓库里是架构文档、决策记录、社区规范和**可测试的核心模块**（PE 导出表解析、ARM64 `SVC` 服务桩解码、系统调用表、地址空间模型、trap 分派，以及对象/句柄、等待同步、区段、文件等 NT 服务族，**110 个宿主单元测试**在 CI 通过；含 Android NDK `arm64-v8a` 交叉编译检查与 Linux arm64 宿主探针 `wnprobe` 原型），**还没有 APK，也尚未在真机上运行任何 PE**。
 
 ## 这是什么
 
@@ -55,9 +60,10 @@ flowchart TB
 | 已有 | 还没有 |
 | --- | --- |
 | 架构设计、5 篇 ADR、路线图、术语表 | **可安装的 APK** |
-| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表、地址空间模型、TrapFrame 与 `SvcTrap`、`NtKernel` 与首批 NT 处理器 | Android 壳、seccomp/signal 集成、会话守护、fork 服务器 |
-| 宿主单元测试（畸形输入、冲突检测、分派行为、内存语义、NT 处理器） | 对象/句柄管理、加载器、系统进程 |
-| CI（Ubuntu GCC/Clang + Windows MSVC）、Issue/PR 模板、社区规范 | 真机验证、镜像下载/解包、图形与音频 |
+| `windroid_core`（C++20）：PE32+ 导出表解析、ARM64 服务桩解码、系统调用表、地址空间模型、TrapFrame 与 `SvcTrap`、`NtKernel` 与 26 个内置处理器（内存、同步、区段、文件） | Android 壳与 JNI 集成、真机 seccomp/SIGSYS 接入、会话守护、fork 服务器 |
+| 对象/句柄管理、等待与同步、区段与视图映射、文件服务（内存后端/宿主目录后端）、`NtClose` 跨服务族统一关闭 | 真实 PE 加载与运行、PEB/TEB/`KUSER_SHARED_DATA`、加载器、进程/线程服务、系统进程 |
+| `host/wnprobe` 原型（raw `svc`、seccomp `SECCOMP_RET_TRAP`、`SIGSYS`、`ucontext` 映射）与 110 个宿主单元测试 | 真机验证、Windows 镜像下载/解包、注册表、图形与音频 |
+| CI（Ubuntu GCC/Clang、Windows MSVC、Android NDK arm64 交叉编译、Linux arm64 原生 `wnprobe`）、Issue/PR 模板、社区规范 | 完整的 Windows 兼容层（ALPC、Win32k、GDI、网络等） |
 
 逐项任务与退出标准见 **[roadmap](docs/roadmap.md)**。
 
@@ -71,7 +77,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。CI 已包含 Android NDK `arm64-v8a` 交叉编译 job（仅编译 `windroid_core`，不在 CI 运行真机）；seccomp/SIGSYS 接入、Android 壳与真机演示会在 M1 逐步加入（见路线图）。
+当前 `windroid_core` 完全可移植，不依赖 Android 或 Windows SDK。CI 包含 Android NDK `arm64-v8a` 交叉编译 job，以及在 `ubuntu-24.04-arm` runner 上原生构建并运行 `host/wnprobe` 的 job；真机上的 App 内 seccomp/SIGSYS 接入、Android 壳与 PE 演示仍在路线图 M1/M2 中。宿主探针的构建与运行说明见 [host/README.md](host/README.md)。
 
 ## 文档地图
 
@@ -82,6 +88,7 @@ ctest --test-dir build -C Release --output-on-failure
 | [docs/roadmap.md](docs/roadmap.md) | M0–M6 里程碑、任务清单、退出标准 |
 | [docs/glossary.md](docs/glossary.md) | NT/Android/项目术语 |
 | [docs/research/memory-model.md](docs/research/memory-model.md) | M1 内存模型与地址空间：已实现的记账语义、首批 NT 处理器、与 Windows 的差异和已知限制 |
+| [host/README.md](host/README.md) | 宿主原型 `wnprobe`：seccomp/SIGSYS 探针、构建方法、已验证与未验证事项 |
 | [docs/adr/](docs/adr/) | 架构决策记录（路线、clean-room、许可证、Prism、服务号绑定） |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 如何参与、开发环境、代码风格、DCO |
 | [GOVERNANCE.md](GOVERNANCE.md) | 治理、共识与 RFC 流程 |
@@ -94,6 +101,15 @@ ctest --test-dir build -C Release --output-on-failure
 - 提交前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，提交需带 DCO `Signed-off-by`（`git commit -s`）。
 - 本项目为 clean-room 实现：**请勿粘贴其他同类项目、Wine、ReactOS 等项目的源码**。
 - AI 辅助贡献欢迎，但提交者需对结果负责，并在 PR 中如实说明。
+
+### 帮忙让更多人看到 WinDroid
+
+项目还在早期，**Star、Watch、分享和真实的试用反馈**对吸引贡献者非常重要：
+
+- 点右上角 **Star** 收藏项目，点 **Watch → Custom → Releases** 订阅里程碑；
+- 把[公告帖](https://github.com/mirexu/windroid/discussions/10)分享给做 Android 系统、虚拟化、模拟器、逆向、ARM64 或 Windows 内核的朋友；
+- 在 [X/Twitter](https://twitter.com/intent/tweet?text=%E5%9C%A8%E6%99%AE%E9%80%9A%20Android%20%E6%89%8B%E6%9C%BA%E4%B8%8A%E5%85%8D%20Root%20%E8%BF%90%E8%A1%8C%20Windows%20ARM64%20%E7%A8%8B%E5%BA%8F%E7%9A%84%E5%BC%80%E6%BA%90%E7%94%A8%E6%88%B7%E6%80%81%20NT%20%E5%86%85%E6%A0%B8%E9%A1%B9%E7%9B%AE&url=https://github.com/mirexu/windroid)、[Reddit](https://www.reddit.com/submit?url=https://github.com/mirexu/windroid&title=WinDroid%3A%20run%20Windows%20ARM64%20user-mode%20programs%20on%20Android%20without%20root) 或 [Hacker News](https://news.ycombinator.com/submitlink?u=https://github.com/mirexu/windroid&t=WinDroid) 转发；
+- 把自己的真机型号、Android 版本和测试结果回复到公告帖或兼容性矩阵 Issue，帮助后来者。
 
 ## 安全提示
 
@@ -111,4 +127,4 @@ WinDroid **不是安全沙箱**。Windows 程序以 App 的 Linux UID 运行，�
 
 **WinDroid** is an open-source (GPL-3.0) project to run Windows programs natively on ordinary ARM64 Android phones **without root or a VM**, using a user-mode NT kernel (`wnkernel`) inside a normal app. Each Windows process is a Linux process; guest `svc` instructions are trapped and dispatched to handlers registered by `Nt*` name, with service numbers discovered dynamically from the image's `ntdll.dll`/`win32u.dll` stubs. Real Windows user-mode binaries (including Microsoft's loader) do the rest. x64/x86 support is planned via Windows 11 Arm's Prism, not a custom translator. WinDroid is an independent implementation: it does not depend on any other project's code, runtime or fork.
 
-**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the host-testable C++20 core (`windroid_core`: PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table, `TrapFrame`/`SvcTrap` dispatch, bookkeeping `AddressSpace` model, and the first `NtKernel` handlers) is implemented with 40 unit tests passing in CI on Linux (GCC/Clang) and Windows (MSVC), plus an Android NDK `arm64-v8a` cross-compile check. Android integration (seccomp/`SIGSYS`, signal stack, host backing) is not implemented, and there is **no APK or on-device PE execution yet**. See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md) and [docs/research/memory-model.md](docs/research/memory-model.md) (Chinese; English translations welcome) to contribute.
+**Status: pre-alpha.** Architecture, ADRs, roadmap and community docs are in place; the host-testable C++20 core (`windroid_core`: PE32+ export parsing, ARM64 `SVC` stub decoding, syscall table, `TrapFrame`/`SvcTrap` dispatch, bookkeeping `AddressSpace` model, and 26 named `NtKernel` handlers covering memory, synchronization objects, sections and files) is implemented with 110 unit tests passing in CI on Linux (GCC/Clang) and Windows (MSVC), plus an Android NDK `arm64-v8a` cross-compile check. A host prototype `host/wnprobe` exercises raw `svc`, seccomp `SECCOMP_RET_TRAP`, `SIGSYS` handling and `ucontext` ↔ `TrapFrame` mapping on Linux arm64 CI; Android app integration, device-side PE loading and real backing stores are not implemented, and there is **no APK or on-device PE execution yet**. See [docs/architecture.md](docs/architecture.md), [docs/roadmap.md](docs/roadmap.md), [docs/research/memory-model.md](docs/research/memory-model.md) and [host/README.md](host/README.md) (Chinese; English translations welcome) to contribute.

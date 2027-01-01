@@ -1,6 +1,15 @@
-// Minimal user-mode NT kernel for M1: wires together the SyscallTable,
-// the AddressSpace bookkeeping model and the SVC trap dispatcher, and
-// registers the first six NT handlers by export name.
+// User-mode NT kernel: wires together the SyscallTable, the AddressSpace
+// bookkeeping model, the SVC trap dispatcher and the M2 service families
+// (memory, synchronization objects, sections/views, files and one kernel-wide
+// NtClose), all registered by export name.
+//
+// Handle spaces are disjoint so the unified NtClose can route a handle to its
+// owner without guessing: synchronization objects use small 4-aligned handles
+// starting at 4 (ObjectManager), sections use handles >= kSectionHandleBase
+// (0x10000000) and files use handles >= kFileHandleBase (0x40000000). NtClose
+// closes whichever open handle matches and returns STATUS_INVALID_HANDLE when
+// no manager owns it. NtClose is registered before the service families so
+// they skip that name and every handle kind is closed through handle_close().
 //
 // Memory access model (M1): handlers read/write guest pointers by direct
 // dereference because the Windows guest and wnkernel share one process
@@ -13,6 +22,9 @@
 #include <cstdint>
 
 #include "windroid/address_space.hpp"
+#include "windroid/file_system.hpp"
+#include "windroid/object_manager.hpp"
+#include "windroid/section_manager.hpp"
 #include "windroid/svc_trap.hpp"
 
 namespace windroid {
@@ -21,8 +33,13 @@ namespace windroid {
 // Windows is (HANDLE)-1.
 inline constexpr std::uint64_t kCurrentProcessHandle = ~std::uint64_t{0};
 
+// First handle allocated by the kernel's file services. Section handles start
+// at kSectionHandleBase (section_manager.hpp) and synchronization handles at 4.
+inline constexpr std::uint64_t kFileHandleBase = 0x40000000ull;
+
 struct NtKernelOptions {
     AddressSpaceConfig address_space{};
+    SectionServicesOptions section_services{};
     SyscallTraceSink trace_sink = nullptr;
     void* trace_user_data = nullptr;
 };
@@ -38,6 +55,12 @@ public:
     const SyscallTable& syscalls() const noexcept { return syscalls_; }
     AddressSpace& address_space() noexcept { return address_space_; }
     const AddressSpace& address_space() const noexcept { return address_space_; }
+    SyncServices& sync_services() noexcept { return sync_services_; }
+    const SyncServices& sync_services() const noexcept { return sync_services_; }
+    SectionServices& section_services() noexcept { return section_services_; }
+    const SectionServices& section_services() const noexcept { return section_services_; }
+    NtFileServices& file_services() noexcept { return file_services_; }
+    const NtFileServices& file_services() const noexcept { return file_services_; }
 
     // Dispatches `instruction` (the 32-bit little-endian word at frame.pc).
     // Unbound services are answered with STATUS_NOT_IMPLEMENTED and traced;
@@ -52,7 +75,9 @@ public:
 
 private:
     void register_builtin_handlers();
+    static NtFileServices::Options file_services_options() noexcept;
 
+    static std::uint64_t handle_close(SyscallCall& call) noexcept;
     static std::uint64_t handle_terminate_process(SyscallCall& call) noexcept;
     static std::uint64_t handle_allocate_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_free_virtual_memory(SyscallCall& call) noexcept;
@@ -60,9 +85,14 @@ private:
     static std::uint64_t handle_query_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_query_system_information(SyscallCall& call) noexcept;
 
-    // Declaration order matters: trap_ references syscalls_.
+    // Declaration order matters: trap_ references syscalls_, section_services_
+    // references address_space_, and the service members are constructed
+    // before register_builtin_handlers() runs in the constructor body.
     SyscallTable syscalls_;
     AddressSpace address_space_;
+    SyncServices sync_services_;
+    SectionServices section_services_;
+    NtFileServices file_services_;
     SvcTrap trap_;
     bool termination_requested_ = false;
     std::uint32_t exit_status_ = 0;

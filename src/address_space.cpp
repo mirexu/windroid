@@ -268,13 +268,18 @@ std::uint32_t AddressSpace::free(std::uint64_t* base, std::uint64_t* size,
             return kStatusFreeVmNotAtBase;
         }
         bool found = false;
+        bool mapped = false;
         for (const MemoryRegion& region : regions_) {
             if (region.allocation_base == allocation) {
                 found = true;
-                break;
+                if (region.type == kMemMapped || region.type == kMemImage) {
+                    mapped = true;
+                }
             }
         }
-        if (!found) {
+        // Mapped views are not private allocations; they are removed with
+        // unmap()/NtUnmapViewOfSection, never with MEM_RELEASE.
+        if (!found || mapped) {
             return kStatusFreeVmNotAtBase;
         }
         regions_.erase(std::remove_if(regions_.begin(), regions_.end(),
@@ -301,6 +306,12 @@ std::uint32_t AddressSpace::free(std::uint64_t* base, std::uint64_t* size,
             return kStatusInvalidParameter;
         }
         const std::uint64_t end = begin + rounded_size;
+        for (const MemoryRegion& region : regions_) {
+            if (region.base < end && begin < region.base + region.size &&
+                (region.type == kMemMapped || region.type == kMemImage)) {
+                return kStatusNotSupported;
+            }
+        }
         if (!range_fully_covered(regions_, begin, end)) {
             return kStatusMemoryNotAllocated;
         }
@@ -361,6 +372,12 @@ std::uint32_t AddressSpace::protect(std::uint64_t* base, std::uint64_t* size,
         if (region.state != RegionState::Commit) {
             return kStatusNotCommitted;
         }
+        if (region.type == kMemMapped || region.type == kMemImage) {
+            // View protection is owned by SectionManager, which enforces the
+            // section's maximum protection; AddressSpace does not change it
+            // behind the view table's back.
+            return kStatusNotSupported;
+        }
         if (first) {
             previous = region.protection;
             first = false;
@@ -377,6 +394,108 @@ std::uint32_t AddressSpace::protect(std::uint64_t* base, std::uint64_t* size,
     *base = begin;
     *size = rounded_size;
     *old_protection = previous;
+    return kStatusSuccess;
+}
+
+std::uint32_t AddressSpace::map(std::uint64_t* base, std::uint64_t* size,
+                                std::uint32_t protection, std::uint32_t type) {
+    if (!valid_ || base == nullptr || size == nullptr) {
+        return kStatusInvalidParameter;
+    }
+    if (type != kMemMapped && type != kMemImage) {
+        return kStatusInvalidParameter;
+    }
+    if (!is_valid_protection(protection)) {
+        return kStatusInvalidPageProtection;
+    }
+    const std::uint64_t page = config_.page_size;
+    const std::uint64_t granularity = config_.allocation_granularity;
+
+    std::uint64_t rounded_size = 0;
+    if (*size == 0 || !align_up(*size, page, &rounded_size)) {
+        return kStatusInvalidParameter;
+    }
+
+    const std::uint64_t hint = *base;
+    std::uint64_t chosen_base = 0;
+    if (hint == 0) {
+        // Kernel picks the lowest free range aligned to allocation granularity.
+        std::uint64_t candidate = 0;
+        if (!align_up(config_.minimum_address, granularity, &candidate)) {
+            return kStatusNoMemory;
+        }
+        for (const MemoryRegion& region : regions_) {
+            const std::uint64_t region_end = region.base + region.size;
+            if (region_end <= candidate) {
+                continue;
+            }
+            if (candidate <= region.base && rounded_size <= region.base - candidate) {
+                break;  // Fits in the gap before this region.
+            }
+            if (!align_up(region_end, granularity, &candidate)) {
+                return kStatusNoMemory;
+            }
+        }
+        if (candidate > config_.limit_address ||
+            rounded_size > config_.limit_address - candidate) {
+            return kStatusNoMemory;
+        }
+        chosen_base = candidate;
+    } else {
+        if ((hint % granularity) != 0) {
+            return kStatusInvalidParameter;
+        }
+        chosen_base = hint;
+        if (chosen_base < config_.minimum_address || chosen_base >= config_.limit_address ||
+            rounded_size > config_.limit_address - chosen_base) {
+            return kStatusInvalidParameter;
+        }
+        const std::uint64_t end = chosen_base + rounded_size;
+        for (const MemoryRegion& region : regions_) {
+            if (region.base < end && chosen_base < region.base + region.size) {
+                return kStatusConflictingAddresses;
+            }
+        }
+    }
+
+    MemoryRegion region;
+    region.base = chosen_base;
+    region.size = rounded_size;
+    region.state = RegionState::Commit;
+    region.protection = protection;
+    region.type = type;
+    region.allocation_base = chosen_base;
+    region.allocation_protection = protection;
+    regions_.push_back(region);
+    normalize(regions_);
+
+    *base = chosen_base;
+    *size = rounded_size;
+    return kStatusSuccess;
+}
+
+std::uint32_t AddressSpace::unmap(std::uint64_t base) {
+    if (!valid_) {
+        return kStatusInvalidParameter;
+    }
+    bool found = false;
+    for (const MemoryRegion& region : regions_) {
+        if (region.allocation_base == base &&
+            (region.type == kMemMapped || region.type == kMemImage)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return kStatusFreeVmNotAtBase;
+    }
+    regions_.erase(std::remove_if(regions_.begin(), regions_.end(),
+                                  [base](const MemoryRegion& region) {
+                                      return region.allocation_base == base &&
+                                             (region.type == kMemMapped ||
+                                              region.type == kMemImage);
+                                  }),
+                   regions_.end());
     return kStatusSuccess;
 }
 

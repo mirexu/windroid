@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "framework.hpp"
@@ -88,7 +90,9 @@ std::uint64_t get_u64(const std::byte* raw, std::size_t offset) {
 
 WD_TEST(nt_kernel_registers_builtin_handlers_by_name) {
     NtKernel kernel;
-    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(6));
+    // 6 core memory services + 10 synchronization services + 4 section services
+    // + 6 file services (7 exports, NtClose already registered by the kernel).
+    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(26));
     WD_CHECK_EQ(kernel.syscalls().bound_count(), std::size_t(0));
     WD_CHECK(kernel.syscalls().find("NtTerminateProcess") == nullptr);  // registered, not yet bound
 
@@ -595,4 +599,135 @@ WD_TEST(nt_kernel_traces_unbound_services_and_keeps_working_then) {
     WD_CHECK(kernel.termination_requested());
     WD_CHECK_EQ(kernel.exit_status(), std::uint32_t(3));
     WD_CHECK_EQ(capture.count, std::size_t(1));
+}
+
+WD_TEST(nt_kernel_routes_nt_close_across_service_families) {
+    constexpr std::uint16_t kSsnCreateEvent = 0x30;
+    constexpr std::uint16_t kSsnCreateSection = 0x31;
+    constexpr std::uint16_t kSsnCreateFile = 0x32;
+    constexpr std::uint16_t kSsnReadFile = 0x33;
+    constexpr std::uint16_t kSsnClose = 0x34;
+
+    NtKernel kernel;
+    auto backend = std::make_unique<MemoryFileBackend>('C');
+    MemoryFileBackend& memory = *backend;
+    WD_CHECK_EQ(memory.add_file("hello.txt", "hello"), kStatusSuccess);
+    kernel.file_services().add_backend(std::move(backend));
+    const BindReport bound = bind_kernel(kernel,
+                                         {{"NtCreateEvent", kSsnCreateEvent},
+                                          {"NtCreateSection", kSsnCreateSection},
+                                          {"NtCreateFile", kSsnCreateFile},
+                                          {"NtReadFile", kSsnReadFile},
+                                          {"NtClose", kSsnClose}});
+    WD_CHECK_EQ(bound.bound, std::size_t(5));
+    WD_CHECK_EQ(bound.issues.size(), std::size_t(0));
+
+    // --- synchronization handle: create/open, then close through kernel NtClose.
+    std::uint64_t event_handle = 0;
+    Invocation r = invoke(kernel, kSsnCreateEvent, {addr_of(&event_handle), 0, 0, 0, 1, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK(kernel.sync_services().objects().is_open(
+        static_cast<ObjectManager::Handle>(event_handle)));
+    r = invoke(kernel, kSsnClose, {event_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK(!kernel.sync_services().objects().is_open(
+        static_cast<ObjectManager::Handle>(event_handle)));
+    r = invoke(kernel, kSsnClose, {event_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidHandle));
+
+    // --- pagefile section handle: created and closed through kernel dispatch.
+    std::uint64_t section_handle = 0;
+    std::uint64_t max_size = 0x4000;
+    r = invoke(kernel, kSsnCreateSection,
+               {addr_of(&section_handle), windroid::section_abi::kSectionAllAccess, 0,
+                addr_of(&max_size), windroid::section_abi::kPageReadWrite, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK(section_handle >= 0x10000000ull && section_handle < 0x40000000ull);
+    SectionInfo section_info;
+    WD_CHECK_EQ(kernel.section_services().manager().query_section(section_handle, section_info),
+                kStatusSuccess);
+    r = invoke(kernel, kSsnClose, {section_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(kernel.section_services().manager().query_section(section_handle, section_info),
+                kStatusInvalidHandle);
+    r = invoke(kernel, kSsnClose, {section_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidHandle));
+
+    // --- file handle: create with stack-passed CreateOptions/Ea arguments,
+    // read through the kernel, then close through kernel NtClose.
+    struct alignas(8) GuestUnicodeString {
+        std::uint16_t length;
+        std::uint16_t maximum_length;
+        std::uint32_t pad;
+        std::uint64_t buffer;
+    };
+    struct alignas(8) GuestObjectAttributes {
+        std::uint32_t length;
+        std::uint32_t pad0;
+        std::uint64_t root_directory;
+        std::uint64_t object_name;
+        std::uint32_t attributes;
+        std::uint32_t pad1;
+        std::uint64_t security_descriptor;
+        std::uint64_t security_quality_of_service;
+    };
+    struct alignas(8) GuestIosb {
+        std::uint32_t status;
+        std::uint32_t pad;
+        std::uint64_t information;
+    };
+    const std::u16string units = u"\\??\\C:\\hello.txt";
+    GuestUnicodeString name{};
+    name.length = static_cast<std::uint16_t>(units.size() * 2);
+    name.maximum_length = name.length;
+    name.buffer = reinterpret_cast<std::uint64_t>(units.data());
+    GuestObjectAttributes oa{};
+    oa.length = sizeof(oa);
+    oa.object_name = addr_of(&name);
+    GuestIosb iosb{};
+    std::uint64_t file_handle = 0;
+    // Synchronous (non-alert) IO so a NULL ByteOffset reads from the handle position.
+    std::uint64_t ext_args[3] = {kFileNonDirectoryFile | kFileSynchronousIoNonAlert, 0, 0};
+    auto invoke_with_sp = [&kernel](std::uint16_t service,
+                                    const std::array<std::uint64_t, 8>& args,
+                                    std::uint64_t sp) {
+        Invocation invocation;
+        for (int i = 0; i < 8; ++i) {
+            invocation.frame.x[i] = args[i];
+        }
+        invocation.frame.x[30] = 0xAB000000u;
+        invocation.frame.pc = 0x400000;
+        invocation.frame.sp = sp;
+        invocation.outcome = kernel.dispatch(invocation.frame, encode_svc(service));
+        return invocation;
+    };
+    r = invoke_with_sp(kSsnCreateFile,
+                       {addr_of(&file_handle), kFileGenericRead, addr_of(&oa), addr_of(&iosb), 0,
+                        0x80, kFileShareAll, kFileOpenIf},
+                       addr_of(&ext_args[0]));
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(iosb.status, std::uint32_t(kStatusSuccess));
+    WD_CHECK_EQ(iosb.information, std::uint64_t(1));  // FILE_OPENED
+    WD_CHECK(file_handle >= kFileHandleBase);
+    WD_CHECK(kernel.file_services().handle_is_open(file_handle));
+
+    std::byte buffer[5] = {};
+    iosb = GuestIosb{};
+    r = invoke(kernel, kSsnReadFile,
+               {file_handle, 0, 0, 0, addr_of(&iosb), addr_of(buffer), 5, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(iosb.information, std::uint64_t(5));
+    WD_CHECK(std::string(reinterpret_cast<const char*>(buffer), 5) == "hello");
+
+    r = invoke(kernel, kSsnClose, {file_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK(!kernel.file_services().handle_is_open(file_handle));
+    r = invoke(kernel, kSsnClose, {file_handle, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidHandle));
+
+    // Raw never-issued handles in any family's range are rejected.
+    r = invoke(kernel, kSsnClose, {0xDEADBEEFull, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidHandle));
+    r = invoke(kernel, kSsnClose, {0, 0, 0, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidHandle));
 }

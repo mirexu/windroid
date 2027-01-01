@@ -1,0 +1,409 @@
+# WinDroid 原生主机探针 `wnprobe`（`host/`）
+
+`wnprobe` 是一个 **AArch64 Linux / Android arm64-v8a 用户态程序**，用来在真实内核上端到端验证 WinDroid 的 guest 系统调用路径：
+
+```
+raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
+  → seccomp-BPF RET_TRAP → SIGSYS（备用信号栈上的 handler）
+  → 从 ucontext 还原 TrapFrame；从 si_call_addr / ucontext.pc 定位 SVC 指令字
+  → SvcTrap::dispatch → SyscallTable（从合成 PE 服务映像 bind 而来）
+  → NtProbeSvc handler：校验 8 个参数，返回 0x57494E44（"WIND"）写入 x0
+  → handler 把 ucontext.pc 设为 svc_pc + 4，内核在 SVC 的下一条指令恢复执行
+  → 记录“已越过 SVC”的标记 0x5A，确认返回地址正是 SVC 之后
+```
+
+本目录只新增文件，不改根 `CMakeLists.txt`、`include/`、`src/`、`tests/`、`host/` 之外的文件。根 `CMakeLists.txt` 已经通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程已有的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
+
+> **当前状态（如实）**：本机是 Windows x64，没有 arm64 Linux 设备、模拟器、qemu-user，也没有可用的 WSL 发行版，**`wnprobe` 的运行时行为尚未在本机执行验证**。本机已验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 host 被干净跳过；对产物做了 ELF / 反汇编检查。运行验证请在 arm64 Linux（CI `ubuntu-24.04-arm` 或真机）执行，见 [§3.2](#32-linux-aarch64原生构建本机未运行ci-目标) 与 [§7](#7-ci-建议)。
+
+---
+
+## 1. 文件清单
+
+| 文件 | 作用 |
+| --- | --- |
+| `host/CMakeLists.txt` | 仅在 Android arm64-v8a 或 Linux aarch64 时定义 `wnprobe`；其它平台打印 `skipped` 并 `return()`。`-Wall -Wextra -Wpedantic -fPIE`，链接 `-pie`，链接 `windroid_core`，include `host/src` 与 `../tests`（后者只给纯头文件 `pe_fixture.hpp`）。 |
+| `host/src/probe_protocol.hpp` | 共享常量、子进程阶段/退出码枚举、`HandlerRecord` / `TraceRecord` / `ProbeReport` POD 布局。 |
+| `host/src/seccomp_filter.hpp/.cpp` | 生成并安装 7 条 cBPF 的 seccomp 过滤器：仅对 `AUDIT_ARCH_AARCH64` 且 `nr == 18` 返回 `SECCOMP_RET_TRAP`，其余一切 `ALLOW`。 |
+| `host/src/sigsys_dispatch.hpp/.cpp` | `sigaltstack` + `sigaction(SIGSYS, SA_SIGINFO \| SA_ONSTACK)` 安装；SIGSYS handler 本体（signal-safe）以及 SVC 定位与 `SvcTrap` 派发、`ucontext` 写回。 |
+| `host/src/ucontext_bridge.hpp/.cpp` | 平台 `ucontext_t` ↔ `windroid::TrapFrame`：Android arm64-v8a 复用 core 的 `capture_trap_frame`/`restore_trap_frame`；AArch64 Linux(glibc) 直接读写 `uc_mcontext`（`struct sigcontext`）。 |
+| `host/src/guest_svc.hpp` | 三条 raw SVC 内联汇编包装：`raw_svc_probe_ssn`（`svc #0x1A2B`）、`raw_svc_unbound_ssn`（`svc #0x1A2C`）、`raw_svc_zero`（`svc #0`）。返回 `{x0, after_marker, svc_pc}`。 |
+| `host/src/probe_services.hpp/.cpp` | `NtProbeSvc` handler、trace sink、`build_probe_service()`（`register_handler` + `make_service_image` + `bind_image`）、`publish_probe_report()`。 |
+| `host/src/wnprobe.cpp` | `main`：建表/绑定/共享内存 → `fork` → 子进程实验（安装信号处理、`NO_NEW_PRIVS`、过滤器、对照调用、两次 guest 陷阱）→ 父进程等待/超时/父隔离对照/14 项检查/打印报告、退出码。 |
+| `host/README.md` | 本文件（设计、内核依据、构建证据、CI、未验证项）。 |
+
+---
+
+## 2. 探针调用矩阵与 14 项检查
+
+子进程（过滤器仅装在 fork 出的子进程线程上；**无 `TSYNC`**，父进程从不安装过滤器或 SIGSYS handler）：
+
+| 步骤 | 指令 / 调用 | x8 | 预期 |
+| --- | --- | --- | --- |
+| 1 | `sigaltstack` + `sigaction(SIGSYS)` | — | 64 KiB 静态备用栈；`SA_SIGINFO \| SA_ONSTACK`，**无 `SA_RESTART`**，空 mask |
+| 2 | `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` | — | 非特权进程安装 seccomp 的前提，同时阻止提权 |
+| 3 | `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)` | — | 7 条 cBPF 仅装到当前线程 |
+| 4 | raw `svc #0` → `getpid` | 172 | 允许；返回子进程 pid |
+| 5 | libc `getpid()` | — | 允许；返回与 4 相同的 pid |
+| 6 | **对照**：raw `svc #0x1A2B`，但 x8=172 | 172 | 内核忽略 imm16，按普通 `getpid` 处理：返回 pid，**不进入** SIGSYS handler（证明过滤器按 x8 系统调用号匹配，而不是按指令编码） |
+| 7 | raw `svc #0` → `write(1, msg, len)` | 64 | 允许；返回写入字节数 |
+| 8 | **探针**：raw `svc #0x1A2B`，x0..x7 = 哨兵参数 | 18 | seccomp `RET_TRAP` → SIGSYS → `NtProbeSvc` 返回 `0x57494E44` 到 x0；SVC 后标记 0x5A 被执行 |
+| 9 | **未绑定**：raw `svc #0x1A2C`，同样 x8=18、x0..x7 哨兵 | 18 | 无绑定项：`SvcTrap` 把 `STATUS_NOT_IMPLEMENTED`（`0xC0000002`）写入 x0，发出 1 条 trace，pc 仍前进到 SVC+4，标记 0x5A 被执行 |
+
+参数：`x0 = 0x0123456789ABCDEF`，`x_i = 0x1111111111111111 * i`（i=1..7）。**x0 低 32 位是 `0x89ABCDEF`，刻意远离 `-ERESTART*` 区间（-512/-513/-514/-516）**，避免 arm64 信号重启逻辑把 x0 当作 syscall 返回值处理（详见 §5.4）。
+
+父进程在 `waitpid()` 之后做 **14 项 `[PASS]/[FAIL]` 检查**（全过打印 `ALL PASS (14 checks)` 并退出 0；有失败退出 1，诊断/框架错误退出 2）：
+
+1. PE 绑定：`NtProbeSvc` 从合成 `ntdll.dll` 绑定到 SSN `0x1A2B`；`0x1A2C` 未绑定；`resolve(0x1A2B)` 命中 handler。
+2. 子进程正常退出（status 0）。
+3. 子进程 raw `svc #0` getpid 与 libc getpid 都返回 fork 出的 pid。
+4. 对照调用（`svc #0x1A2B` + x8=172）返回 pid，未被捕获。
+5. 子进程 raw `svc #0` write 返回写入长度。
+6. 探针：x0 == `0x57494E44` 且 SVC 后标记 == `0x5A`。
+7. 未绑定：x0 == `0xC0000002` 且标记 == `0x5A`。
+8. SIGSYS handler 恰好进入 2 次（探针 + 未绑定），`SYS_SECCOMP`、`si_syscall == 18`、无定位失败/无记录溢出。
+9. handler 运行在备用信号栈上（`altstack_hits == handler_invocations`）。
+10. 探针记录：`si_code == 1 (SYS_SECCOMP)`、`si_syscall == 18`、`si_errno == 0`、SVC 立即数 == `0x1A2B`、指令字 == `0xD4000001 | (0x1A2B << 5)`、定位到的 `svc_pc` 等于包装器用 `ADR` 算出的地址、`raw_pc ∈ {svc_pc, svc_pc+4}`、`si_call_addr ∈ {svc_pc, svc_pc+4}`、在备用栈上、`bound=1, dispatched=1`、结果 `0x57494E44`、恢复后 `pc == svc_pc + 4`。
+11. 未绑定记录：同上（立即数 `0x1A2C`、`bound=0, dispatched=0`、结果 `0xC0000002`、恢复后 `pc == svc_pc+4`）。
+12. trace：恰好 1 条；`trace.pc == svc_pc`、`service == 0x1A2C`、`bound=0, implemented=0`、`result == 0xC0000002`、`module/name` 为空；x0..x7 与期望参数一致；已成功处理的探针调用不产生 trace。
+13. `NtProbeSvc` 恰好执行 1 次，8 个参数全部匹配，返回 `0x57494E44`。
+14. 父进程隔离：父进程 raw `svc #0` getpid 仍正常；父进程 raw `svc #0` + **x8=18** 零参数到达真实内核并返回负数 errno（`[-4095, -1]`，Ubuntu 24.04 内核 ≥ 6.8 上 `nr 18` 是 `sys_ni_syscall`，预期 `-ENOSYS = -38`；≤6.6 上是只读 `lookup_dcookie(0, NULL, 0)`，只返回错误）。若过滤器泄漏到父进程，该调用会被 SIGSYS 杀死或得到探针 magic，检查即失败。
+
+子进程各阶段写入共享报告 `child_stage`（0..10，10=done），失败时返回 `kExit*` 退出码（10..19，见 `probe_protocol.hpp`）；父进程超时 20 秒会用 `SIGKILL` 结束子进程，防止 handler 缺陷导致死循环挂住 CI。
+
+---
+
+## 3. 构建与已验证证据
+
+环境：Windows x64；NDK `C:\Users\Administrator\AppData\Local\Android\Sdk\ndk\27.2.12479018`（Clang 18.0.3）；CMake 3.22.1 与 Ninja 在 `...\Android\Sdk\cmake\3.22.1\bin`；MSVC 为 VS 2022 BuildTools（19.44.35228.0）。
+
+### 3.1 Android arm64-v8a（NDK 交叉编译，本机已验证通过）
+
+```powershell
+$sdk   = 'C:\Users\Administrator\AppData\Local\Android\Sdk'
+$cmake = "$sdk\cmake\3.22.1\bin\cmake.exe"
+$ninja = "$sdk\cmake\3.22.1\bin\ninja.exe"
+$ndk   = "$sdk\ndk\27.2.12479018"
+
+& $cmake -S . -B build-host-ndk -G Ninja `
+  -DCMAKE_MAKE_PROGRAM="$ninja" `
+  -DCMAKE_TOOLCHAIN_FILE="$ndk\build\cmake\android.toolchain.cmake" `
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 `
+  -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+
+& $cmake --build build-host-ndk --target wnprobe -j 4
+```
+
+本机结果（`--clean-first` 全量重编译）：
+
+- configure exit 0；build exit 0，共 18 步：`windroid_core` 的 11 个源文件（含 `src/trap_frame_android.cpp`）→ `libwindroid_core.a` → host 5 个源文件 → `Linking CXX executable host\wnprobe`。
+- 产物：`build-host-ndk/host/wnprobe`，**1,766,736 字节**（`/build-*/` 已被 `.gitignore` 忽略）。
+- `llvm-readelf -h`：`Class: ELF64`、`Type: DYN (Shared object file)`、`Machine: AArch64`；`llvm-readelf -d`：`FLAGS_1: NOW PIE`、`BIND_NOW`，`NEEDED: libm.so, libdl.so, libc.so`；`INTERP: /system/bin/linker64`（NDK 目标为 Android API 29，故产物是 **Android 可执行文件**，不是 glibc Linux 可执行文件——它不能在 Ubuntu 上直接原生运行，见 §3.2/§7）。
+- 独立复核（更严格的警告选项）：用 NDK `clang++.exe --target=aarch64-linux-android29 --sysroot=<ndk sysroot> -std=c++20 -O2 -g -DANDROID -fPIE -fstack-protector-strong -Wall -Wextra -Wpedantic -Werror` 逐个编译 `src/{arm64,pe_image,syscall_table,svc_trap,trap_frame,trap_frame_android}.cpp` 与 `host/src/*.cpp`，再 `-pie` 链接到 `build-host-ndk/isolated/wnprobe`（1,435,080 字节）：**0 warning、0 error、link exit 0**（隔离目录仅用于更严格编译检查）。
+
+反汇编核对（`llvm-objdump -d build-host-ndk/host/wnprobe`，产物中 7 条 `svc`）：
+
+```asm
+; 对照：x8=getpid(172)，立即数却是 0x1a2b
+16c14: mov  w8, #0xac          // 172
+16c18: adr  x10, 0x16c18
+16c1c: add  x10, x10, #0x8
+16c20: svc  #0x1a2b
+16c24: mov  x9, #0x5a          // SVC 之后才会执行的标记
+; 探针：x8=18（运行时值），x0..x7 为哨兵，立即数 0x1a2b
+16cdc: adr  x10, 0x16cdc
+16ce0: add  x10, x10, #0x8
+16ce4: svc  #0x1a2b
+16ce8: mov  x9, #0x5a
+; 未绑定：x8=18，立即数 0x1a2c
+16d2c: adr  x10, 0x16d2c
+16d30: add  x10, x10, #0x8
+16d34: svc  #0x1a2c
+16d38: mov  x9, #0x5a
+```
+
+可见 `ADR` 始终算出 `svc_pc = ADR地址 + 8`（即 `svc` 指令字地址），SVC 后紧邻 `mov x9, #0x5a`（`after_marker` 在编译器的分配下落在 x9/x10/x26 等输出寄存器）。
+
+### 3.2 Linux aarch64（原生构建；本机未运行，CI 目标）
+
+`host/CMakeLists.txt` 同时接受 **Linux aarch64/arm64**（glibc）原生构建；`ucontext_bridge.cpp` 的 glibc 分支直接读写 `ucontext_t::uc_mcontext`（`struct sigcontext` 的 `regs[31]`、`sp`、`pc`、`pstate`）。在 arm64 Linux 机器/runner 上：
+
+```bash
+cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+cmake --build build-linux-arm64 --target wnprobe --parallel
+./build-linux-arm64/host/wnprobe        # 预期退出码 0，最后一行：ALL PASS (14 checks)
+```
+
+- 这条路径 **本机没有编译或运行**（Windows x64，无 aarch64 Linux 编译器/运行环境；NDK 产物是 Android/bionic ELF，需要 `/system/bin/linker64`，不能在 Ubuntu 原生执行）。glibc 分支仅按 glibc aarch64 头文件布局编写并人工核对；首次在 arm64 Linux 上构建若遇头文件/宏差异，属于计划内需由 CI 暴露的风险（见 §6）。
+- 运行时若需要更详细的证据，直接看 stdout 的 `[INFO] record[i]` 行：它会打印 `raw_pc`（相对 `svc_pc` 的关系）、`si_call_addr`（相对 `svc_pc` 的关系）、`si_syscall`、`si_code`、`si_errno`、`via`（定位方式）等真实值。
+
+### 3.3 Windows MSVC 根构建（host 干净跳过，本机已验证）
+
+```powershell
+$cmake = 'C:\Users\Administrator\AppData\Local\Android\Sdk\cmake\3.22.1\bin\cmake.exe'
+& $cmake -S . -B build-host-msvc -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+& $cmake --build build-host-msvc --config Release -j 4
+```
+
+本机结果：
+
+- configure exit 0，输出包含：`-- WinDroid wnprobe: skipped (requires AArch64 Linux or Android arm64-v8a; current target is 'Windows AMD64')`。
+- build exit 0：`windroid_core.vcxproj -> build-host-msvc\Release\windroid_core.lib`；`build-host-msvc` 中没有生成任何 host 目标（`CMakeCache.txt` 不含 `wnprobe`），host 目录下只有 CMake 自动生成的脚手架。
+- 说明：`build-host-msvc` 是本任务新建的独立构建目录，未触碰其它成员正在使用的 `build/`。
+
+### 3.4 Android 设备上试运行（后续步骤，本机未验证）
+
+`wnprobe` 是一个独立的 Android arm64 ELF 可执行文件（**不是 APK，也不是 JNI 库**），构建产物为 `build-host-ndk/host/wnprobe`（`/system/bin/linker64`、bionic、`PIE`、`BIND_NOW`）。拿到 arm64 Android 设备/模拟器后可尝试：
+
+```bash
+adb push build-host-ndk/host/wnprobe /data/local/tmp/wnprobe
+adb shell chmod 755 /data/local/tmp/wnprobe
+adb shell /data/local/tmp/wnprobe        # 预期：ALL PASS (14 checks)，退出码 0
+```
+
+- 在 `adb shell`（`shell` 域）下运行与在应用进程里运行并不等价：**应用进程由 zygote fork，会继承 zygote 的 seccomp 策略**（其上再叠加我们的 BPF 过滤器——嵌套过滤器按最严格结果生效，可能改变允许/拦截行为）；还受 **SELinux 域**限制、**W^X / 可执行内存策略**（本程序是磁盘上的 PIE 可执行文件，不是 JIT 代码）、信号备用栈限制、`PR_SET_NO_NEW_PRIVS` 与 seccomp 安装权限等影响；`__NR_lookup_dcookie`（18）在 Android 内核/GKI 上的接线与 errno 也可能与 Ubuntu 不同（本探针父进程检查只要求负数 errno）。
+- 嵌入真实 Android 应用（jniLibs/`exec` 或直接链接进 native 库）需要另行设计、打包与真机验证；**本任务只交付主机原型与 NDK 交叉编译验证，以上 Android 应用侧与真机行为均未验证**。
+
+---
+
+## 4. 关键设计
+
+### 4.1 seccomp 过滤器：只按“探针调用号”拦截
+
+`build_probe_filter(18)` 生成 **7 条 cBPF**（`seccomp_filter.cpp`）：
+
+```
+0: A = seccomp_data.arch                       (offset 4)
+1: if A == AUDIT_ARCH_AARCH64 goto 3 else goto 2
+2: return SECCOMP_RET_ALLOW                    (非 AArch64 永不 TRAP)
+3: A = seccomp_data.nr                         (offset 0)
+4: if A == 18 goto 6 else goto 5
+5: return SECCOMP_RET_ALLOW                    (其余所有系统调用放行)
+6: return SECCOMP_RET_TRAP                     (data=0 → si_errno=0)
+```
+
+- 只 trap Linux 系统调用号 `18`（`__NR_lookup_dcookie`；无 libc 包装，探针期间 libc 不会调用它；≥6.8 内核为 `sys_ni_syscall`）。
+- 过滤器只看 `arch` 与 `nr`，**不匹配 SVC 立即数**；`svc #0x1A2B` + x8=172 的对照调用证明拦截来自 x8 而非指令编码。
+- 安装顺序：先 `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)`，再 `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`；**不带 `SECCOMP_FILTER_FLAG_TSYNC`**，仅作用于调用线程（子进程），父进程与其它线程完全不受影响；父进程末尾的 raw `svc #0` + x8=18 对照检查过滤器没有泄漏。
+- `install_probe_filter()` 在过滤器生效前用 `std::vector` 构造程序，`prctl` 由内核拷贝后才析构；`prctl` 之后子进程路径不再分配内存（`run_child` 只用内联包装、libc `getpid`、`_exit`）。
+
+### 4.2 SIGSYS 安装与 async-signal-safe 约束
+
+- 备用信号栈：`alignas(16) std::byte g_altstack[64 * 1024]`（静态 BSS，不依赖 `SIGSTKSZ` 宏的 libc 差异），`sigaltstack()` 注册；`sigaction(SIGSYS, ...)` 使用 `SA_SIGINFO | SA_ONSTACK`，**不加 `SA_RESTART`**，空信号掩码。
+- handler 入口只做 **async-signal-safe** 操作：
+  - 对静态/共享 POD 的普通读写：`g_sigsys_state`、`ProbeReport`（`mmap(MAP_SHARED | MAP_ANONYMOUS)` 预分配，placement-new 在 fork 前完成；无指针、无 `std::string`、无堆对象）；固定大小数组（`records[4]`、`trace[8]`、`char module[24]/name[32]`）。
+  - 纯函数 `windroid::arm64::is_svc()` / `svc_immediate()`、`SvcTrap::dispatch()`（固定数组查表 + 至多一次绑定 handler/trace sink 调用）、`capture_ucontext()` / `restore_ucontext()`（寄存器逐项拷贝）。
+  - 绑定 handler `handle_nt_probe_svc()` 只校验参数并写 POD 计数器；trace sink `record_trace()` 只做定长拷贝。
+  - **没有** `malloc/new/free`、`std::vector/std::string`、`printf/stdio`、`mutex/锁`、`errno` 访问、线程局部初始化、动态链接惰性解析（APK/Android 默认 `BIND_NOW`；构建产物亦 `BIND_NOW`）或任何系统调用（handler 内不调用 `write`，所有输出由父进程在 `waitpid` 之后打印）。
+  - 局部变量取地址仅用于判定“当前是否在备用栈上”（`altstack_hits`），不越界访问。
+- Android 构建下直接复用 `windroid_core` 的 `capture_trap_frame`/`restore_trap_frame`（`src/trap_frame_android.cpp` 仅在 `ANDROID && arm64-v8a` 编入 core）；Linux glibc 分支在 `ucontext_bridge.cpp` 中直接读写 `uc_mcontext` 的 `regs/sp/pc/pstate`，不动 FPSIMD/SVE、`fault_address`、信号掩码与保留区。
+- `si_call_addr` / `si_syscall` 在 glibc/bionic 头文件里是宏（`_sifields._sigsys._call_addr` 等）；`sigsys_dispatch.cpp` 在包含任何头之前定义 `_GNU_SOURCE`，报告结构体字段改名为 `sig_call_addr` / `sig_syscall` 以避免宏展开冲突。
+
+### 4.3 关键问题：`ucontext.pc` 指向哪条指令？`si_call_addr` 是什么？
+
+这是本任务最容易想当然的地方，下面按 Linux v6.12 源码逐条给出依据（链接见 §8）：
+
+1. **arm64 进入 SVC 时硬件把 ELR_EL1 设为 SVC 的下一条指令（SVC+4）**，所以 `pt_regs.pc == SVC+4`。`arch/arm64/kernel/syscall.c` 的 `do_el0_svc()` 调用 `el0_svc_common(regs, regs->regs[8], __NR_syscalls, sys_call_table)`：系统调用号取自 `x8`，**SVC 的 imm16 被完全忽略**；`el0_svc_common()` 保存 `regs->orig_x0 = regs->regs[0]`、`regs->syscallno = scno`。
+2. **seccomp `RET_TRAP`**（`kernel/seccomp.c`）：
+   ```c
+   case SECCOMP_RET_TRAP:
+       /* Show the handler the original registers. */
+       syscall_rollback(current, current_pt_regs());
+       /* Let the filter pass back 16 bits of data. */
+       force_sig_seccomp(this_syscall, data, false);
+       goto skip;
+   ```
+   `syscall_rollback()` 在 arm64（`arch/arm64/include/asm/syscall.h`）**只恢复 x0**：`regs->regs[0] = regs->orig_x0;`，**不回退 PC**。
+3. **`force_sig_seccomp()`**（`kernel/signal.c`）：
+   ```c
+   info.si_signo = SIGSYS;
+   info.si_code  = SYS_SECCOMP;
+   info.si_call_addr = (void __user *)KSTK_EIP(current);
+   info.si_errno = reason;          // 我们的 RET_TRAP data = 0 → si_errno = 0
+   info.si_arch = syscall_get_arch(current);
+   info.si_syscall = syscall;       // 这里是 x8 的原系统调用号 18
+   ```
+   而 `arch/arm64/include/asm/processor.h` 定义 `KSTK_EIP(tsk) = ((unsigned long)task_pt_regs(tsk)->pc)`。**因此 Linux 源码里 `si_call_addr` 是“信号生成时的 `regs->pc`”，在正常 arm64 路径上等于 `SVC+4`（SVC 的下一条指令），而不是 SVC 指令自身的地址**。`man 2 seccomp` 把它描述为“the address of the system call instruction”，与 arm64 源码的实际取值存在歧义；不同架构/内核也可能不同。**探针不盲信 `si_call_addr`**：
+   - 先用 `si_call_addr - 4` 读指令，但只在 `si_call_addr == raw_pc || si_call_addr == raw_pc + 4` 时才尝试（保证读的是内核刚刚执行过的 SVC 邻域，不会读野地址）；
+   - 否则回退到 `raw_pc - 4`，再回退到 `raw_pc`；每个候选都必须通过 `arm64::is_svc()` 解码校验。
+4. **信号帧里的 `uc_mcontext.pc`**（`arch/arm64/kernel/signal.c`）：`setup_sigframe()` 先把 `regs->regs[0..30]/sp/pc/pstate` 写入信号帧的 `uc_mcontext`，之后才由 `setup_return()` 把 `regs->pc` 改成 handler 入口、`regs->sp` 改成备用栈。所以 handler 看到的 **`ucontext.pc` 是“被中断时的 pc”**，正常路径为 `SVC+4`，且 `x0..x7` 保持用户态原值（`syscall_rollback` 已恢复 orig x0）。
+5. **重启 quirk（x0 被当作 syscall 返回值）**：`arch/arm64/kernel/signal.c` 的 `do_signal()` 在 `in_syscall(regs)` 时执行：
+   ```c
+   continue_addr = regs->pc;                    // 正常 = SVC+4
+   restart_addr  = continue_addr - 4;           // = SVC
+   retval = regs->regs[0];                      // 32 位截断后比较
+   switch (retval) {
+   case -ERESTARTNOHAND: case -ERESTARTSYS:
+   case -ERESTARTNOINTR: case -ERESTART_RESTARTBLOCK:
+       regs->regs[0] = regs->orig_x0;
+       regs->pc = restart_addr;                 // 先假定要重启
+       break;
+   }
+   ```
+   接着在 `get_signal(&ksig)` 成功后，对 `-ERESTARTNOHAND`、`-ERESTART_RESTARTBLOCK`、以及无 `SA_RESTART` 的 `-ERESTARTSYS` 会回退：`regs->regs[0] = -EINTR; regs->pc = continue_addr;`；但 **`-ERESTARTNOINTR`（-513）不在回退条件里**，于是：
+   - `x0` 的 32 位值等于 `-ERESTARTNOINTR` 时：**handler 看到的 `ucontext.pc == SVC`（被回退到 `restart_addr`），x0 仍是原始 x0**；`si_call_addr` 在步骤 3 已经取值为 `SVC+4`（早于 `do_signal` 的重启处理），因此可能出现 `si_call_addr = raw_pc + 4` 而 `raw_pc = svc_pc`。
+   - x0 的 32 位值等于 `-ERESTARTSYS/-ERESTARTNOHAND/-ERESTART_RESTARTBLOCK` 时：**x0 被内核改写为 `-EINTR`（-4）**，且 `pc = SVC+4`。
+   - gVisor 的 systrap 平台专门记录了这一 arm64 内核行为（`pkg/sentry/platform/systrap/subprocess_arm64.go` 注释与 `if sysno := int32(regs.Regs[8]); sysno >= 0 && int32(regs.Regs[0]) == -int32(ERESTARTNOINTR) { regs.Pc += arch.SyscallWidth }`），相关 issue 见 #15511/#15514。
+6. **探针的应对**：
+   - 探针参数 `x0 = 0x0123456789ABCDEF`（低 32 位 `0x89ABCDEF`）不等于任何 `-ERESTART*` 码，所以正常内核上 `do_signal()` 不会回退 PC、也不会改写 x0：预期 `raw_pc = SVC+4`、`si_call_addr = SVC+4`、handler 看到 x0 哨兵，SvcTrap 收到 8 个原始参数并返回 `0x57494E44`。
+   - 即使某个内核/沙箱（如 gVisor 等）出现 `raw_pc = SVC` 或 `si_call_addr = SVC+4` 的 quirk，定位算法也会命中：`raw_pc = SVC, si_call_addr = SVC+4` 时 `call_addr == raw_pc + 4` 成立 → 尝试 `call_addr - 4 = SVC` 并通过 `is_svc` → 仍能定位并派发。
+   - **恢复规则**：定位到 `svc_pc` 后，handler 把 `frame.pc = svc_pc`，调用 `SvcTrap::dispatch(frame, instruction)`（其契约要求 `frame.pc` 指向 SVC；成功/未绑定路径都会写 `x0 = result` 并 `pc += 4`），再把 `frame.x[0]`、`frame.pc = svc_pc + 4` 写回 ucontext。因此无论处理前 `raw_pc` 是 `svc_pc+4` 还是 `svc_pc`，**返回用户态时都从 `SVC+4` 继续**，SVC 不会重放。
+   - **兜底**：若 `si_code != SYS_SECCOMP`、`si_syscall != 18`、`trap == nullptr`，或三个候选位置都不是 `svc` 指令：不调用 `dispatch`，写 `x0 = 0xBAD0D15A`（`kResultNotDispatched`）、`pc = raw_pc + 4`，累加 `bad_siginfo` 或 `locate_failures`，保证不会崩溃、不会在原指令上无限重陷；对应检查会失败并打印原始记录，便于定位。若 `raw_pc` 恰为 SVC 且后续候选也都不是 SVC（理论上不应发生），同样进入该兜底。
+
+真实运行输出中的关键证据行长这样（字段全部来自内核给出/处理器观察，不做推断替换）：
+
+```
+[INFO] record[0]: raw_pc=0x... (svc_pc+4) si_call_addr=0x... (svc_pc+4) si_syscall=18 si_code=1 si_errno=0 | svc_pc=0x... insn=0xd4000d57 ssn=0x1a2b via=si_call_addr-4 | restored_pc=svc_pc+4=1 result=0x57494e44 dispatched=1 bound=1 altstack=1
+```
+
+（`insn` 的值：`0xD4000001 | (0x1A2B << 5) = 0xD4034561`；`0x1A2C` 对应 `0xD4034581`，均由 `llvm-objdump` 在产物中确认为 `svc #0x1a2b` / `svc #0x1a2c`。`via` 预期为 `si_call_addr-4`；若真机出现 `pc-4` 或 `pc`，记录与检查同样接受并在 `[INFO]` 中体现。）
+
+### 4.4 raw SVC 内联汇编与编译器约束（`guest_svc.hpp`）
+
+为什么不用 `syscall()`/libc：guest ABI 把 Windows 服务号放在 SVC 的 imm16，而 Linux arm64 从 x8 取号——`svc #0x1A2B` 同时携带“x8 = Linux 调用号”和“imm16 = guest SSN”，任何 libc 包装都无法表达；还必须精确控制/观察 SVC 之后是否真的执行了下一条指令。
+
+每个包装（`raw_svc_probe_ssn` / `raw_svc_unbound_ssn` / `raw_svc_zero`）的汇编模板：
+
+```asm
+adr  <svc_pc>, .          ; svc_pc = 本 ADR 的地址
+add  <svc_pc>, <svc_pc>, #8  ; +8 = SVC 指令字地址（ADR 在 SVC 之前 2 条指令）
+svc  #<imm16>             ; 进入内核；x8 选择 Linux 调用号
+movz <after>, #0x5a       ; 只有从 SVC+4 恢复才会执行
+```
+
+约束设计（全部用显式寄存器变量 / 输出操作数，避免硬编码临时寄存器）：
+
+- 输入：`x0` 为读写输出 `"+r"(x0)`（同时作为第 0 个参数和返回值），`x1..x7`、`x8` 为只读输入 `"r"(xN)`；`x8` 是**运行时** Linux 调用号（`linux_nr`），不是立即数。
+- 输出：`after` 与 `svc_pc` 都是 **early-clobber** `"=&r"`：它们在 asm 内被写，编译器不能把它们分配到任何输入寄存器或 `x0`，也不会与彼此重叠；`"+r"(x0)` 与固定寄存器 `x1..x8` 不冲突。
+- `"memory"` clobber：告知编译器系统调用可能读写内存；不设 `"cc"`，因为 `adr/add(无 S)/movz/svc` 都不改 NZCV 条件标志（`add` 没有 `S` 后缀）。
+- 立即数用两层字符串化宏生成 `svc #0x1A2B` 等；`svc_pc` 在 `SVC` 之前由 `ADR+8` 计算，即使执行被重启也得到同一地址。标记 `0x5A` 由编译器自行分配目标寄存器，不依赖硬编码 `x9`（反汇编可见编译结果为 `mov x9, #0x5a` / `mov x10, #0x5a` / `mov x26, #0x5a`，均在 SVC 之后、结果返回之前）。
+- 包装返回 `GuestSvcResult{x0, after_marker, svc_pc}`；探针在子进程内核对 `x0` 与 `after`，父进程在 waitpid 后再次核对 `guest_probe_x0/after/svc_pc` 与 handler 记录的 `svc_pc` 一致（证明 SVC 地址确实就是 `ADR+8` 算出的 guest 指令地址）。
+
+### 4.5 PE 服务绑定（真实 `bind_image` 路径，不引入 framework/引擎）
+
+`build_probe_service()`（`probe_services.cpp`）：
+
+1. `table.register_handler("NtProbeSvc", &handle_nt_probe_svc)`；
+2. 用 `tests/pe_fixture.hpp`（纯头文件，`windroid::test_fixture::make_service_image({{"NtProbeSvc", 0x1A2B}}, "ntdll.dll")`）构造带导出表/服务桩 `svc #ssn; ret` 的合成 PE 映像；
+3. `table.bind_image(*image, "ntdll.dll")` —— 与真实 PE 映像绑定完全相同的导出表解析路径（`SyscallTable` + `PeImage`）；
+4. 校验 `BindReport`（`bound == 1, already_bound == 0, ignored == 0, issues.empty()`）、`handler_count == 1`、`bound_count == 1`、`resolve(0x1A2B)` 命中 `NtProbeSvc`/`ntdll.dll`/本 handler、`resolve(0x1A2C) == nullptr`。
+
+host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用于 include 这个头文件。`SvcTrap` 是 core 的 `include/windroid/svc_trap.hpp` 真实实现；trace 回调 `record_trace` 与 handler 均只写预分配共享报告。
+
+### 4.6 共享报告、父子隔离与超时
+
+- `mmap(nullptr, sizeof(ProbeReport), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0)` → placement-new `ProbeReport{}`（fork 前，纯 POD、无指针）；`publish_probe_report()` 发布给 handler 与 trace sink；`SvcTrap trap(table, &record_trace, report)` 在 fork 前构造，`table` 此后只读。
+- 子进程 `run_child()` 只返回退出码，由父进程 `_exit(code)`（不跑 atexit/析构/stdio flush）；父进程在 `waitpid` 成功后才读取共享报告——子进程退出与父进程读取之间由 `waitpid` 建立先后关系；报告中的 `child_stage` 即使子进程被意外杀死也能说明执行到哪一步。
+- 父进程用 `SIGALRM`（20s）+ `waitpid` 循环：超时后 `kill(child, SIGKILL)` 并标记 `timed_out`，检查 2 失败，不会挂住 CI。
+- 父进程自身在等待前后都不装过滤器/SIGSYS handler；父隔离检查确认 raw `svc #0` getpid 正常、raw `svc #0` + x8=18 得到内核负 errno（而非探针 magic）。
+
+---
+
+## 5. 本机验证记录（摘要）
+
+| 项目 | 结果 | 证据 |
+| --- | --- | --- |
+| NDK 27.2 arm64-v8a CMake configure | 通过，exit 0 | `build-host-ndk/` |
+| NDK arm64-v8a `--target wnprobe`（clean-first 全量 18 步） | 通过，exit 0 | `build-host-ndk/host/wnprobe`（1,766,736 B） |
+| ELF 检查 | ELF64 AArch64 **DYN / PIE**（`FLAGS_1: NOW PIE`），`INTERP=/system/bin/linker64` | `llvm-readelf -h/-d/-l` |
+| 独立严格编译（`-Werror`，`aarch64-linux-android29`） | 0 warning / 0 error / link exit 0 | `build-host-ndk/isolated/wnprobe`（1,435,080 B） |
+| SVC 反汇编核对 | 7 条 `svc`：`svc #0`×4、`svc #0x1a2b`×2、`svc #0x1a2c`×1（指令字分别为 `0xd4000001`、`0xd4034561`、`0xd4034581`）；三条包装的 `ADR+8` 地址均指向对应 SVC；SVC 后紧跟 `mov x?, #0x5a` | `llvm-objdump -d` |
+| MSVC 根 configure | 通过，exit 0；输出 `WinDroid wnprobe: skipped (... current target is 'Windows AMD64')` | `build-host-msvc/` |
+| MSVC 根 build（Release） | 通过，exit 0；只构建 `windroid_core.lib`，无 host 目标 | `build-host-msvc/Release/windroid_core.lib` |
+| **实际运行 `wnprobe`** | **未验证**（本机无 arm64 Linux 运行环境） | 见 §6 |
+
+复现命令见 §3.1 / §3.3；本机所有构建目录（`build-host-ndk/`、`build-host-msvc/`）均匹配 `.gitignore` 的 `/build-*/`，不进入版本库。
+
+> 备注：NDK 构建第一次尝试时，其他成员正在修改的 `include/windroid/file_system.hpp:495`（`explicit NtFileServices(const Options& options = {});` 与嵌套 `Options::default_drive = 0`）在 Clang 18 下报 `default member initializer ... needed within definition of enclosing class`；已通知 lead，该文件随后由 owner 修复，之后 host 构建全程通过。本任务未修改 `include/` 或 `src/`。
+
+---
+
+## 6. 未验证项与风险（如实声明）
+
+1. **运行时行为全部未在本机执行**：本机为 Windows x64；无 Android 设备/模拟器、无 qemu-user、无 docker；`wsl.exe` 存在但无任何已安装发行版。因此以下内容目前只是“按内核源码设计 + 编译/链接/静态检查通过”，**没有**观察到真实 PASS 输出：
+   - SIGSYS 是否按预期在备用栈上送达、handler 进入次数与记录；
+   - 真实内核上 `ucontext.pc` 与 `si_call_addr` 的实际值/关系（源码推断：正常均为 `SVC+4`，`via=si_call_addr-4`）；
+   - 探针 `x0=0x57494E44`、未绑定 `x0=0xC0000002`、marker `0x5A`、trace 内容、父进程隔离。
+   CI 运行后请以 stdout 的 `[PASS]/[FAIL]`、`[INFO] record[...]` 与 `ALL PASS (14 checks)` 为准。**本文件不声称已运行通过。**
+2. **Linux glibc aarch64 构建分支未在本机编译**：本机只验证了 NDK（bionic、`__ANDROID__`）路径；`ucontext_bridge.cpp` 的 `#elif defined(__aarch64__) && defined(__linux__)`（glibc）分支、glibc 下 `_GNU_SOURCE` + `si_call_addr`/`si_syscall`、`mcontext_t` 字段仅按头文件布局人工核对。`ubuntu-24.04-arm` CI job 将首次验证该路径；若 glibc 头文件有差异，预计只需小幅调整（`ucontext_bridge.cpp` / feature 宏），不影响设计。
+3. **Android 真机运行未验证**：构建产物是 Android ELF（`/system/bin/linker64`、bionic），未在设备/模拟器上执行；即使 `adb shell` 环境通常允许非特权进程在 `NO_NEW_PRIVS` 后安装 seccomp，也未实测。应用进程侧风险（zygote 继承的 seccomp 策略、SELinux、W^X/可执行文件加载、信号栈、`__NR_lookup_dcookie` 在 Android 内核上的接线等）均未验证；本原型不是 APK。
+3b. **GCC 零警告未验证**：本机只有 MSVC 与 NDK Clang 18；`-Wall -Wextra -Wpedantic`（以及 `-Werror`）下的零警告只对 Clang 18/NDK 验证过，Ubuntu 24.04 的 GCC 13 仅由 CI 首次检验（根构建未开 `-Werror`，即使出现个别警告也不会阻断构建，但需按任务要求清零）。
+4. **内核版本/平台差异**：内核结论基于 Linux v6.12 源码，并用 gVisor 的注释交叉验证了 ERESTART quirk；不同内核版本、Android GKI 或 gVisor/systrap 等沙箱可能表现不同。handler 已同时兼容 `raw_pc = svc_pc+4` 与 `raw_pc = svc_pc`，且对异常 siginfo/定位失败有兜底；若在非常规内核上检查失败，`[INFO] record[...]` 行会给出实际的 `raw_pc`/`si_call_addr`/`via`，便于判定。
+5. **`__NR_lookup_dcookie`（18）的假设**：≥6.8 内核（含 Ubuntu 24.04 的 6.8）上为 `sys_ni_syscall` → 父进程调用返回 `-ENOSYS`；≤6.6 为只读 `lookup_dcookie(0, NULL, 0)` → 负 errno。检查只要求 `x0 ∈ [-4095, -1]` 且不等于探针 magic。若某些内核/沙箱对此号有其它行为（返回 0、正数或杀死进程），父隔离检查会失败并打印 `parent:` 行；此时需要更换探针调用号（`probe_protocol.hpp` 中的 `kProbeLinuxSyscall`）。
+6. **`si_errno == 0` 依赖**：过滤器使用 `SECCOMP_RET_TRAP`（data=0），`force_sig_seccomp(..., reason=0, ...)` 把 `si_errno` 设为 `reason=0`（源码见 §4.3）。若未来改成带 data 的 `SECCOMP_RET_TRAP`，检查需同步调整。
+7. **`--target` 为 Android API 29 的 bionic 语义**（如 `SIGSTKSZ` 差异被静态 64 KiB 数组规避）；NDK 版本固定 r27.2。
+8. **检查 14 的“负 errno”范围**按 Linux `MAX_ERRNO=4095` 设定（`[-4095, -1]`）。
+
+---
+
+## 7. CI 建议
+
+建议在 `.github/workflows/`（现有 CI 由 lead/其他成员维护，本任务不修改工作流文件）中增加两个 host job：
+
+### 7.1 `host-wnprobe-linux-arm64`（真正运行探针，推荐必加）
+
+```yaml
+  host-wnprobe-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+      - name: Build wnprobe
+        run: cmake --build build-linux-arm64 --target wnprobe --parallel
+      - name: Run wnprobe
+        run: ./build-linux-arm64/host/wnprobe
+```
+
+- `runs-on: ubuntu-24.04-arm` 是 GitHub 托管 arm64 公开 runner 的标签（若仓库/计划无此 runner，可改成团队自托管 aarch64 runner 的标签；命令相同）。
+- 预期：退出码 0，输出 14 行 `[PASS]`、`ALL PASS (14 checks)`；若首次运行失败，保留 `[INFO] record[...]`/`[INFO] parent:` 等完整日志用于定位。
+- 说明：该 job 构建 `windroid_core`（含其他成员的源文件）在 Linux aarch64/GCC 下；如果其它成员源码在 Linux/GCC 下有编译问题，需要他们修复（host 目录本身不依赖那些模块的额外特性，只用 core 的 `SyscallTable`/`SvcTrap`/`PeImage`/arm64）。可先单独用 NDK job 验证 host 目标本身。
+
+### 7.2 `host-wnprobe-android-arm64`（NDK 交叉编译冒烟，可选）
+
+GitHub `ubuntu-latest` runner 自带 Android SDK/NDK；可按镜像实际版本用 `$ANDROID_NDK_HOME`（或安装固定 r27.2）：
+
+```yaml
+  host-wnprobe-android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (NDK arm64-v8a)
+        run: |
+          cmake -S . -B build-android-wnprobe -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+      - name: Build wnprobe
+        run: cmake --build build-android-wnprobe --target wnprobe --parallel
+      - name: Check ELF (PIE/AArch64)
+        run: |
+          file build-android-wnprobe/host/wnprobe
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h -d build-android-wnprobe/host/wnprobe | grep -E 'Machine|Type:|PIE|NEEDED'
+```
+
+（若 runner 未设 `ANDROID_NDK_HOME`，可改用 `$ANDROID_NDK_LATEST_HOME` 或先 `sdkmanager "ndk;27.2.12479018"` 并指向对应路径；本机已验证的 NDK 版本为 r27.2.12479018、CMake 3.22.1、Ninja。）
+
+### 7.3 手动/等价运行命令（给 lead 直接复制）
+
+```bash
+# arm64 Linux runner / 真机（真正运行）：预期 ALL PASS (14 checks)
+cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF \
+  && cmake --build build-linux-arm64 --target wnprobe --parallel \
+  && ./build-linux-arm64/host/wnprobe
+```
+
+---
+
+## 8. 参考链接（Linux v6.12 / gVisor master）
+
+- `arch/arm64/kernel/syscall.c`（`do_el0_svc` 取 `regs->regs[8]`；`el0_svc_common` 保存 `orig_x0`/`syscallno`）：<https://github.com/torvalds/linux/blob/v6.12/arch/arm64/kernel/syscall.c>
+- `kernel/seccomp.c`（`SECCOMP_RET_TRAP` → `syscall_rollback` + `force_sig_seccomp`）：<https://github.com/torvalds/linux/blob/v6.12/kernel/seccomp.c>
+- `arch/arm64/include/asm/syscall.h`（`syscall_rollback`: `regs->regs[0] = regs->orig_x0;`）：<https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/syscall.h>
+- `kernel/signal.c`（`force_sig_seccomp`: `si_call_addr = KSTK_EIP(current)`、`si_errno = reason`、`si_syscall`）：<https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c>
+- `arch/arm64/include/asm/processor.h`（`#define KSTK_EIP(tsk) ((unsigned long)task_pt_regs(tsk)->pc)`）：<https://github.com/torvalds/linux/blob/v6.12/arch/arm64/include/asm/processor.h>
+- `arch/arm64/kernel/signal.c`（`setup_sigframe` 写入 `uc_mcontext.pc = regs->pc`；`setup_return` 改 `regs->pc = handler`；`do_signal` 的 `continue_addr/restart_addr` 与 ERESTART 回退条件）：<https://github.com/torvalds/linux/blob/v6.12/arch/arm64/kernel/signal.c>
+- gVisor systrap arm64 对 ERESTARTNOINTR/信号帧行为的注释与修正：<https://github.com/google/gvisor/blob/master/pkg/sentry/platform/systrap/subprocess_arm64.go>
+- gVisor issues：#15511、#15514（arm64 信号路径对 x0/PC 的异常处理）
+- `man 2 seccomp`（`SECCOMP_RET_TRAP`、`SIGSYS`、`si_call_addr`/`si_syscall`/`si_errno` 字段说明）

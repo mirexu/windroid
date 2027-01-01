@@ -96,7 +96,7 @@ flowchart TB
 3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
 4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
 - 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
-- **当前实现进度（宿主可测试部分）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及首批 NT 处理器所在的 `NtKernel`（`include/windroid/nt_kernel.hpp`）。**尚未实现**：Android 侧 seccomp 规则、`SIGSYS` 处理、备用信号栈、`ucontext_t` ↔ `TrapFrame` 映射与 `SyscallCall` 装配，因此本节的宿主集成仍待完成。
+- **当前实现进度（宿主可测试部分）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`，`dispatch(TrapFrame&, instruction)`：非 `SVC` 指令不触碰现场；已绑定处理器调用、写回 `x0` 并前进 PC；未绑定服务号返回 `STATUS_NOT_IMPLEMENTED` 并通过 `SyscallTraceSink` 记录）、按名字注册/按 SSN 绑定的 `SyscallTable`，以及 `NtKernel`（`include/windroid/nt_kernel.hpp`，按名字注册 26 个内置处理器：6 个内存/查询、10 个同步对象、4 个区段、6 个文件服务，并统一路由 `NtClose`）。宿主原型 `host/wnprobe` 已验证 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext` ↔ `TrapFrame` → `SvcTrap` 的路径（Linux arm64 原生运行由 CI 执行，Android 设备侧仍待接入）。**尚未实现**：Android App 内 seccomp 规则、备用信号栈、真实后备存储与在设备上运行 PE。
 
 ### 5.3 进程创建
 
@@ -123,6 +123,7 @@ flowchart TB
 - 对象类型：Event/Mutant/Semaphore/Timer/Thread/Process/File/Section/Key/Token/Port（ALPC）/Directory/SymbolicLink 等。每对象有引用计数、类型、名字（可空）、会话内唯一 ID；安全描述符首版为宽松/最小实现，后续再补访问检查。
 - 每进程维护句柄表 `句柄值 → 对象`；跨进程共享通过 session 共享对象表 + 每进程句柄项。关闭句柄、进程退出、最后一个引用释放时触发对象析构/等待唤醒。
 - 命名空间（`\BaseNamedObjects`、`\KnownDlls`、`\Device`、`\REGISTRY` 等）由 session 守护维护。
+- **当前实现进度（M2 宿主核心）**：`object_manager.hpp` 实现对象管理、句柄表（`0x4` 起步、单调递增不复用）与 10 个等待/同步处理器；`section_manager.hpp` 实现区段对象、句柄（`kSectionHandleBase`）、页文件/文件区段与视图映射/读写/查询；`file_system.hpp` 实现文件句柄（`0x40000000` 起步）、内存后端与宿主目录后端、创建/打开/读写/查询信息/枚举目录。`NtKernel` 在每次 dispatch 时激活这些服务族、把文件扩展参数读取器指向 guest `frame.sp`，再按句柄范围把 `NtClose` 路由到同步、区段或文件服务。句柄表、区段、文件对象均只存在于单个进程内，跨进程共享与 session 命名空间尚未实现；文件服务以单线程假设运行，尚不支持删除/重命名/SetInformationFile、异步 I/O、EA 与 oplock，详见各头文件注释与测试。
 
 ### 5.7 启动链与加载器
 
@@ -135,6 +136,7 @@ flowchart TB
 - 文件系统：`C:\` 基于解包镜像（覆盖层写时复制到 App 私有目录），`Z:\` 映射到用户选择的宿主目录（SAF/共享存储的桥接）；路径大小写不敏感；共享模式与锁表在会话内维护。
 - `NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtQueryDirectoryFile/NtQueryInformationFile/NtSetInformationFile/NtDeviceIoControlFile` 为首批文件服务；AFD（网络）、命名管道、mailslot 等设备另设类型处理器。
 - 注册表：解析离线 hive（`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT` 与用户 `NTUSER.DAT`），读取走内存索引；写入进追加日志/覆盖层，退出时合并，不直接破坏原 hive 文件。
+- **当前实现进度**：`MemoryFileBackend`（进程内文件与目录，供测试/覆盖层）与 `HostDirectoryBackend`（宿主目录映射为盘符）已实现；文件服务支持六种 CreateDisposition、共享模式、case-insensitive 路径与 `FileDirectoryInformation`/`FileBothDirectoryInformation` 枚举。尚未实现 `NtSetInformationFile`、`NtDeviceIoControlFile`、真实镜像解包/覆盖层与跨进程共享。
 
 ### 5.9 窗口、图形、输入
 
@@ -183,10 +185,10 @@ WinDroid/
 ├─ README.md / LICENSE / 社区文档
 ├─ docs/                 架构、愿景、路线图、ADR、研究笔记、术语表
 ├─ include/windroid/     可移植核心头文件（host 与 Android 共用）
-├─ src/                  windroid_core：PE/桩解码/系统调用表/trap 分派/地址空间/NtKernel 首批处理器（后续：对象、句柄表、真实后备存储）
+├─ src/                  windroid_core：PE/桩解码/系统调用表/trap 分派/地址空间/NtKernel/对象/区段/文件（后续：真实后备存储、映像加载、进程与线程服务）
 ├─ tests/                宿主单元测试（CTest；不依赖 Android）
 ├─ app/                  Android 壳（Kotlin + JNI + 前台服务 + 引导下载）——待建
-├─ host/                 Android native：trap 层、seccomp、会话守护、fork 服务器——待建
+├─ host/                 Linux arm64 / Android 宿主原型 wnprobe（seccomp/SIGSYS/ucontext 桥）；Android native 壳、会话守护、fork 服务器——待建
 ├─ system/               内核语义：对象、句柄、内存、等待、文件系统、注册表——待建（M1 首批内存/查询处理器以纯记账模型暂驻 windroid_core）
 ├─ win32k/               窗口/消息/GDI/DWM/UMD——待建
 ├─ media/               Android 帧缓冲/输入/音频侧车——待建
@@ -198,7 +200,7 @@ WinDroid/
 ## 10. 构建与测试策略
 
 - Host 单元测试：CMake ≥ 3.22 + C++20，GitHub Actions 在 Ubuntu（GCC、Clang）与 Windows（MSVC）上构建并运行 `ctest`（见 `.github/workflows/ci.yml`）。
-- Android 交叉编译：NDK r27+ 的 `arm64-v8a`；CI 已加入 `android-arm64` job，用 NDK 编译 `windroid_core` 做编译检查（尚未纳入 `host/`、`system/`，也不在 CI 里跑真机）。
+- Android 交叉编译：NDK r27+ 的 `arm64-v8a`；CI 的 `android-arm64` job 用 NDK 编译 `windroid_core`（含 `host/wnprobe`）做编译检查（不在 CI 里跑 Android 真机）。CI 另有 `host-wnprobe-linux-arm64` job 在 `ubuntu-24.04-arm` 上原生构建并运行 `wnprobe`。
 - 真机验证：每个里程碑都需要一台真实 ARM64 手机上的演示与录像/日志；Android 模拟器不能验证本项目的关键假设，不作为验收依据。
 - 测试风格：core 模块先写失败用例再实现；解析不可信输入必须有截断/畸形样本；所有退出标准必须可复现。
 
