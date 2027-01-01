@@ -138,10 +138,24 @@ public:
     //   A range intersecting a mapped view yields NOT_SUPPORTED: SectionManager
     //   owns a view's protection (validated against the section's maximum
     //   protection), so it must not be changed behind its back.
-    //   NtProtectVirtualMemory therefore rejects mapped views in this
-    //   milestone.
+    //   NtProtectVirtualMemory routes ranges inside a section view to
+    //   SectionManager::protect_view(), which validates the request and calls
+    //   protect_view_pages(); protect() itself still rejects mapped views.
     std::uint32_t protect(std::uint64_t* base, std::uint64_t* size,
                           std::uint32_t new_protection, std::uint32_t* old_protection);
+
+    // Changes page protections for a range backed entirely by section views.
+    // This is the low-level half of NtProtectVirtualMemory on mapped views:
+    // SectionManager validates the requested protection against the section's
+    // maximum and keeps its ViewInfo in sync before calling this. Unlike
+    // protect(), this method accepts only kMemMapped/kMemImage committed
+    // regions and returns NOT_SUPPORTED for private or mixed ranges. It does not
+    // update the view's allocation_protection; NtQueryVirtualMemory reports the
+    // per-page protection through MemoryInfo::protection and keeps the original
+    // allocation protection in MemoryInfo::allocation_protection.
+    std::uint32_t protect_view_pages(std::uint64_t* base, std::uint64_t* size,
+                                     std::uint32_t new_protection,
+                                     std::uint32_t* old_protection);
 
     // NtQueryVirtualMemory(MemoryBasicInformation) semantics.
     //   The page containing `address` is located. For a free gap, base is the

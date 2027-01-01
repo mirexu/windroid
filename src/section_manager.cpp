@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "windroid/address_space.hpp"
+#include "windroid/pe_loader.hpp"
 
 namespace windroid {
 namespace abi = section_abi;
@@ -242,6 +243,25 @@ struct SectionManager::Impl {
             return it;
         }
         return views.end();
+    }
+
+    // Reads the effective protection of the page containing `address` from the
+    // AddressSpace. Returns false when the page is not a committed view region.
+    // Permissions after protect_view() live per page in the AddressSpace, so
+    // read_view()/write_view() consult this instead of ViewInfo::page_protection.
+    bool page_protection(std::uint64_t address, std::uint32_t& protection) const noexcept {
+        if (address_space == nullptr) {
+            return false;
+        }
+        MemoryInfo memory{};
+        if (address_space->query(address, memory) != kStatusSuccess) {
+            return false;
+        }
+        if (memory.state != RegionState::Commit) {
+            return false;
+        }
+        protection = memory.protection;
+        return true;
     }
 
     // Removes bookkeeping for a section whose last reference just went away.
@@ -484,8 +504,30 @@ std::uint32_t SectionManager::create_file_section(const std::vector<std::uint8_t
     if (effective == 0) {
         return kStatusInvalidParameter;
     }
+    // A SEC_IMAGE section exposes the loader's virtual layout, not the flat
+    // on-disk file.  Lay out a real PE32+ image at its section RVAs and size
+    // the section by SizeOfImage so RVAs near the end of the image remain
+    // addressable even when they lie beyond the raw file length.  Synthetic
+    // image fixtures that are not parseable PEs keep the flat file behaviour.
+    std::vector<std::uint8_t> laid_out;
     std::uint64_t rounded = 0;
-    if (!round_up(effective, d.page_size, &rounded)) {
+    if (is_image) {
+        const auto bytes = std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(file_bytes.data() + file_offset),
+            static_cast<std::size_t>(effective));
+        const auto executable = PeExecutable::parse(bytes, nullptr);
+        if (executable) {
+            std::vector<std::byte> image;
+            if (executable->layout(image, nullptr) && !image.empty() &&
+                round_up(static_cast<std::uint64_t>(image.size()), d.page_size, &rounded)) {
+                laid_out.resize(image.size());
+                std::memcpy(laid_out.data(), image.data(), image.size());
+            } else {
+                rounded = 0;
+            }
+        }
+    }
+    if (laid_out.empty() && !round_up(effective, d.page_size, &rounded)) {
         return kStatusInvalidParameter;
     }
     bool named = false;
@@ -515,13 +557,17 @@ std::uint32_t SectionManager::create_file_section(const std::vector<std::uint8_t
     // Copy the file range into page-sized shared pages. Bytes past the
     // effective length inside the last page stay zero.
     const std::uint64_t page_count = rounded / d.page_size;
-    const std::uint8_t* source = file_bytes.data() + static_cast<std::size_t>(file_offset);
+    const std::uint8_t* source = laid_out.empty()
+                                     ? file_bytes.data() + static_cast<std::size_t>(file_offset)
+                                     : laid_out.data();
+    const std::uint64_t source_size =
+        laid_out.empty() ? effective : static_cast<std::uint64_t>(laid_out.size());
     for (std::uint64_t page_index = 0; page_index < page_count; ++page_index) {
         const std::uint64_t start = page_index * d.page_size;
-        if (start >= effective) {
+        if (start >= source_size) {
             break;
         }
-        const std::uint64_t chunk = std::min<std::uint64_t>(d.page_size, effective - start);
+        const std::uint64_t chunk = std::min<std::uint64_t>(d.page_size, source_size - start);
         std::vector<std::uint8_t> page(static_cast<std::size_t>(d.page_size), 0);
         std::memcpy(page.data(), source + static_cast<std::size_t>(start),
                     static_cast<std::size_t>(chunk));
@@ -618,7 +664,12 @@ std::uint32_t SectionManager::map_view(const MapViewRequest& request, ViewInfo* 
         abi::kMemTopDown | abi::kMemDifferentImageBaseOk;
     const std::uint32_t remaining = request.allocation_type &
                                     ~(abi::kMemReserve | kAllowedAllocationFlags);
-    if (remaining != abi::kMemCommit) {
+    // Pagefile views must ask for MEM_COMMIT explicitly. Image and file views
+    // may omit it: the real Windows loader maps KnownDlls images with only
+    // MEM_DIFFERENT_IMAGE_BASE_OK in AllocationType, and the resource loader
+    // maps data-file sections with AllocationType == 0.
+    if (remaining != abi::kMemCommit &&
+        !(section->kind != SectionKind::Pagefile && remaining == 0)) {
         return kStatusInvalidParameter;
     }
     const std::uint64_t page = d.page_size;
@@ -747,6 +798,81 @@ std::uint32_t SectionManager::query_view(std::uint64_t address, ViewInfo& info) 
     return kStatusSuccess;
 }
 
+std::uint32_t SectionManager::protect_view(std::uint64_t* base, std::uint64_t* size,
+                                           std::uint32_t new_protection,
+                                           std::uint32_t* old_protection) {
+    if (impl_ == nullptr || base == nullptr || size == nullptr ||
+        old_protection == nullptr) {
+        return kStatusInvalidParameter;
+    }
+    if (!is_valid_page_protection(new_protection)) {
+        return kStatusInvalidPageProtection;
+    }
+    if (*size == 0) {
+        return kStatusInvalidParameter;
+    }
+    Impl& d = *impl_;
+    const std::uint64_t page = d.page_size;
+    if (page == 0) {
+        return kStatusInvalidParameter;
+    }
+    const std::uint64_t begin = *base - (*base % page);
+    if (*size > UINT64_MAX - (page - 1)) {
+        return kStatusInvalidParameter;
+    }
+    const std::uint64_t rounded_size = ((*size + page - 1) / page) * page;
+    auto it = d.find_view(begin);
+    if (it == d.views.end()) {
+        return kStatusNotMappedView;
+    }
+    ViewObject& view = it->second;
+    const std::uint64_t view_end = view.info.base_address + view.info.size;
+    if (begin < view.info.base_address || rounded_size > view_end - begin) {
+        return kStatusNotSupported;
+    }
+    // NtProtectVirtualMemory on a mapped view may make copy-on-write pages
+    // directly writable (ntdll does exactly this for image data pages). A
+    // WRITECOPY/EXECUTE_WRITECOPY section maximum therefore permits the
+    // corresponding directly-writable protection; the bytes remain private to
+    // the view because the backing keeps its copy-on-write origin.
+    std::uint32_t effective_maximum = view.section->page_protection;
+    if (effective_maximum == abi::kPageWriteCopy) {
+        effective_maximum = abi::kPageReadWrite;
+    } else if (effective_maximum == abi::kPageExecuteWriteCopy) {
+        effective_maximum = abi::kPageExecuteReadWrite;
+    }
+    // Image views are backed by sections whose individual pages carry their
+    // own protections (headers read-only, code execute/read, data read/write).
+    // The loader maps the whole image with the section's initial protection
+    // and immediately adjusts subranges through NtProtectVirtualMemory, even
+    // when the initial protection is PAGE_EXECUTE.  Keep the compatibility
+    // restrictions for data/pagefile-backed sections, but let the image
+    // loader set valid per-page protections on an image view.  An image
+    // created with SEC_IMAGE_NO_EXECUTE must never gain an executable page.
+    if (view.section->kind == SectionKind::Image) {
+        if ((view.section->allocation_attributes & abi::kSecNoCache) != 0 &&
+            is_executable_protection(new_protection)) {
+            return kStatusSectionProtection;
+        }
+    } else if (!view_protection_allowed(effective_maximum, new_protection)) {
+        return kStatusSectionProtection;
+    }
+    std::uint64_t protected_base = begin;
+    std::uint64_t protected_size = rounded_size;
+    std::uint32_t previous = 0;
+    const std::uint32_t status = d.address_space->protect_view_pages(
+        &protected_base, &protected_size, new_protection, &previous);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+    view.info.page_protection = new_protection;
+    view.info.requested_protection = new_protection;
+    *base = protected_base;
+    *size = protected_size;
+    *old_protection = previous;
+    return kStatusSuccess;
+}
+
 std::uint32_t SectionManager::query_section(std::uint64_t section_handle,
                                             SectionInfo& info) const {
     Impl& d = *impl_;
@@ -792,8 +918,81 @@ std::uint32_t SectionManager::read_view(std::uint64_t view_address, std::uint64_
     if (size > info.size - start) {
         return kStatusInvalidViewSize;
     }
-    if (!is_readable_protection(info.page_protection)) {
+    // Permissions are evaluated per page from the AddressSpace, so pages whose
+    // protection was changed by protect_view() are enforced individually.
+    const std::uint64_t page = d.page_size;
+    if (page == 0) {
+        return kStatusInvalidParameter;
+    }
+    const std::uint64_t first_page = start / page;
+    const std::uint64_t last_page =
+        size == 0 ? (start >= info.size ? (info.size - 1) / page : start / page)
+                  : (start + size - 1) / page;
+    for (std::uint64_t view_page = first_page; view_page <= last_page; ++view_page) {
+        std::uint32_t protection = 0;
+        if (!d.page_protection(info.base_address + view_page * page, protection)) {
+            return kStatusNotMappedView;
+        }
+        if (!is_readable_protection(protection)) {
+            return kStatusAccessViolation;
+        }
+    }
+    if (info.kind == SectionKind::Pagefile && start + size > info.committed_size) {
         return kStatusAccessViolation;
+    }
+    if (size == 0) {
+        return kStatusSuccess;
+    }
+    const std::uint64_t first_section_page = info.section_offset / page;
+    std::uint8_t* destination = static_cast<std::uint8_t*>(buffer);
+    std::uint64_t position = start;
+    std::size_t remaining = size;
+    while (remaining > 0) {
+        const std::uint64_t view_page = position / page;
+        const std::uint64_t page_offset = position % page;
+        const std::size_t chunk =
+            static_cast<std::size_t>(std::min<std::uint64_t>(remaining, page - page_offset));
+        const std::uint8_t* source = nullptr;
+        auto private_it = view.private_pages.find(view_page);
+        if (private_it != view.private_pages.end()) {
+            source = private_it->second.data();
+        } else {
+            auto shared_it = view.section->shared_pages.find(first_section_page + view_page);
+            if (shared_it != view.section->shared_pages.end()) {
+                source = shared_it->second.data();
+            }
+        }
+        if (source == nullptr) {
+            std::memset(destination, 0, chunk);
+        } else {
+            std::memcpy(destination, source + static_cast<std::size_t>(page_offset), chunk);
+        }
+        destination += chunk;
+        position += chunk;
+        remaining -= chunk;
+    }
+    return kStatusSuccess;
+}
+
+std::uint32_t SectionManager::read_view_backing(std::uint64_t view_address, std::uint64_t offset,
+                                                void* buffer, std::size_t size) const noexcept {
+    Impl& d = *impl_;
+    if (buffer == nullptr && size != 0) {
+        return kStatusInvalidParameter;
+    }
+    const auto it = d.find_view(view_address);
+    if (it == d.views.end()) {
+        return kStatusNotMappedView;
+    }
+    const ViewObject& view = it->second;
+    const ViewInfo& info = view.info;
+    const std::uint64_t relative = view_address - info.base_address;
+    if (offset > info.size - relative) {
+        return kStatusInvalidViewSize;
+    }
+    const std::uint64_t start = relative + offset;
+    if (size > info.size - start) {
+        return kStatusInvalidViewSize;
     }
     if (info.kind == SectionKind::Pagefile && start + size > info.committed_size) {
         return kStatusAccessViolation;
@@ -812,11 +1011,12 @@ std::uint32_t SectionManager::read_view(std::uint64_t view_address, std::uint64_
         const std::size_t chunk =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, page - page_offset));
         const std::uint8_t* source = nullptr;
-        auto private_it = view.private_pages.find(view_page);
+        const auto private_it = view.private_pages.find(view_page);
         if (private_it != view.private_pages.end()) {
             source = private_it->second.data();
         } else {
-            auto shared_it = view.section->shared_pages.find(first_section_page + view_page);
+            const auto shared_it =
+                view.section->shared_pages.find(first_section_page + view_page);
             if (shared_it != view.section->shared_pages.end()) {
                 source = shared_it->second.data();
             }
@@ -853,18 +1053,38 @@ std::uint32_t SectionManager::write_view(std::uint64_t view_address, std::uint64
     if (size > info.size - start) {
         return kStatusInvalidViewSize;
     }
-    const bool direct = is_writable_protection(info.page_protection);
-    const bool copy_on_write = is_copy_on_write_protection(info.page_protection);
-    if (!direct && !copy_on_write) {
-        return kStatusAccessViolation;
+    // Permissions are evaluated per page from the AddressSpace (protect_view()
+    // may have changed individual pages). Every page in the range must be
+    // writable or copy-on-write before any byte is written.
+    const std::uint64_t page = d.page_size;
+    if (page == 0) {
+        return kStatusInvalidParameter;
     }
+    const std::uint64_t first_page = start / page;
+    const std::uint64_t last_page =
+        size == 0 ? (start >= info.size ? (info.size - 1) / page : start / page)
+                  : (start + size - 1) / page;
+    for (std::uint64_t view_page = first_page; view_page <= last_page; ++view_page) {
+        std::uint32_t protection = 0;
+        if (!d.page_protection(info.base_address + view_page * page, protection)) {
+            return kStatusNotMappedView;
+        }
+        if (!is_writable_protection(protection) &&
+            !is_copy_on_write_protection(protection)) {
+            return kStatusAccessViolation;
+        }
+    }
+    // A WRITECOPY/EXECUTE_WRITECOPY section keeps its copy-on-write origin for
+    // every view: even after a page is made directly writable, the write lands
+    // in the view's private copy and never in the shared section bytes.
+    const bool section_copy_on_write =
+        is_copy_on_write_protection(view.section->page_protection);
     if (info.kind == SectionKind::Pagefile && start + size > info.committed_size) {
         return kStatusAccessViolation;
     }
     if (size == 0) {
         return kStatusSuccess;
     }
-    const std::uint64_t page = d.page_size;
     const std::uint64_t first_section_page = info.section_offset / page;
     const std::uint8_t* source = static_cast<const std::uint8_t*>(buffer);
     std::uint64_t position = start;
@@ -874,7 +1094,12 @@ std::uint32_t SectionManager::write_view(std::uint64_t view_address, std::uint64
         const std::uint64_t page_offset = position % page;
         const std::size_t chunk =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, page - page_offset));
-        if (direct) {
+        std::uint32_t protection = 0;
+        if (!d.page_protection(info.base_address + view_page * page, protection)) {
+            return kStatusNotMappedView;
+        }
+        const bool direct = is_writable_protection(protection) && !section_copy_on_write;
+        if (direct && view.private_pages.find(view_page) == view.private_pages.end()) {
             auto& shared = view.section->shared_pages[first_section_page + view_page];
             if (shared.empty()) {
                 shared.assign(static_cast<std::size_t>(page), 0);
@@ -1095,15 +1320,22 @@ std::uint64_t SectionServices::handle_open_section(SyscallCall& call) {
     if (name_status != kStatusSuccess) {
         return name_status;
     }
-    if (named && root_directory != 0) {
-        return kStatusNotSupported;
-    }
-    if (!named) {
-        return kStatusObjectNameNotFound;
-    }
     std::uint64_t handle = 0;
-    const std::uint32_t status = services->manager_.open_section(
-        name, static_cast<std::uint32_t>(desired_access), &handle);
+    std::uint32_t status = kStatusSuccess;
+    if (named && root_directory != 0) {
+        if (services->options_.open_resolver == nullptr) {
+            return kStatusNotSupported;
+        }
+        status = services->options_.open_resolver(
+            services->options_.open_resolver_context, root_directory, name,
+            static_cast<std::uint32_t>(desired_access), &handle);
+    } else {
+        if (!named) {
+            return kStatusObjectNameNotFound;
+        }
+        status = services->manager_.open_section(
+            name, static_cast<std::uint32_t>(desired_access), &handle);
+    }
     if (status != kStatusSuccess) {
         return status;
     }
@@ -1177,17 +1409,16 @@ std::uint64_t SectionServices::handle_map_view_of_section(SyscallCall& call) {
         }
         section_offset = raw;
     }
-    std::uint64_t allocation_type = 0;
-    std::uint64_t protection = 0;
-    if (!read_guest_u64(guest_sp, allocation_type) ||
-        !read_guest_u64(guest_sp + 8, protection)) {
+    // AllocationType and Win32Protect are ULONG stack arguments. The ARM64
+    // wrappers in ntdll store them with `str wN, [sp]` / `str wN, [sp, #8]`,
+    // leaving the upper half of each eight-byte slot undefined. Reading a
+    // full 64-bit word here rejects valid mappings (for example resource
+    // sections) whenever that padding happens to be non-zero.
+    std::uint32_t allocation_type = 0;
+    std::uint32_t protection = 0;
+    if (!read_guest_u32(guest_sp, allocation_type) ||
+        !read_guest_u32(guest_sp + 8, protection)) {
         return kStatusAccessViolation;
-    }
-    if (allocation_type > 0xFFFFFFFFull) {
-        return kStatusInvalidParameter;
-    }
-    if (protection > 0xFFFFFFFFull) {
-        return kStatusInvalidPageProtection;
     }
     MapViewRequest request;
     request.section_handle = section_handle;
@@ -1197,8 +1428,8 @@ std::uint64_t SectionServices::handle_map_view_of_section(SyscallCall& call) {
     request.section_offset = section_offset;
     request.view_size = view_size_value;
     request.inherit_disposition = static_cast<std::uint32_t>(inherit_disposition);
-    request.allocation_type = static_cast<std::uint32_t>(allocation_type);
-    request.page_protection = static_cast<std::uint32_t>(protection);
+    request.allocation_type = allocation_type;
+    request.page_protection = protection;
     SectionManager& manager = services->manager_;
     ViewInfo mapped;
     const std::uint32_t status = manager.map_view(request, &mapped);
@@ -1219,6 +1450,9 @@ std::uint64_t SectionServices::handle_map_view_of_section(SyscallCall& call) {
     if (offset_pointer != 0 && !write_guest_u64(offset_pointer, mapped.section_offset)) {
         rollback();
         return kStatusAccessViolation;
+    }
+    if (services->options_.view_observer != nullptr) {
+        services->options_.view_observer(services->options_.view_observer_context, mapped);
     }
     return kStatusSuccess;
 }

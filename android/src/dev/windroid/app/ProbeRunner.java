@@ -17,40 +17,44 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs five packaged native probe executables as child processes of the app and
+ * Runs six packaged native probe executables as child processes of the app and
  * captures their stdout:
  *
- *   stage 1/5  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
+ *   stage 1/6  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
  *                          ucontext -> TrapFrame (the bare trap path).
- *   stage 2/5  wnkernel  - the real in-process NtKernel driven through that same
+ *   stage 2/6  wnkernel  - the real in-process NtKernel driven through that same
  *                          path: PE-derived NT service numbers, virtual memory,
  *                          manual-reset events, sections, files and NtClose.
- *   stage 3/5  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
+ *   stage 3/6  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
  *                          its IAT against synthetic ntdll.dll and enters the
  *                          PE entry point; the guest's own imported-service
  *                          calls reach NtKernel through the SIGSYS path.
- *   stage 4/5  wnrealntdll - optional: if the user placed ntdll.dll in the app's
+ *   stage 4/6  wnrealntdll - optional: if the user placed ntdll.dll in the app's
  *                          files directory, parses it, rewrites its syscall
  *                          stubs in memory to the gate shape, binds services by
  *                          export name and runs the self-made hello_real PE on
  *                          the real image's SSNs. No Microsoft binary is shipped.
- *   stage 5/5  wrealimage - optional: if the user placed cmd.exe and its
+ *   stage 5/6  wrealimage - optional: if the user placed cmd.exe and its
  *                          dependencies (plus apisetschema.dll) in
  *                          files/system32, statically loads the real ARM64
  *                          cmd.exe import closure: API Set resolution, forwarded
  *                          exports, base relocations and IAT patching. No
  *                          Windows code is executed and nothing is shipped.
+ *   stage 6/6  wnrealinit - optional: loads the real ARM64 ntdll, kernelbase,
+ *                          kernel32, ucrtbase and cmd.exe into WinDroid's
+ *                          user-mode NT kernel and runs the real cmd.exe
+ *                          in-process to execute `ver` and `dir C:\`.
  *
  * The executables are stored in the APK's native library directory as
- * libwnprobe_exec.so, libwnkernel_exec.so, libwnpe_exec.so and
- * libwnrealntdll_exec.so, libwrealimage_exec.so so that Android
+ * libwnprobe_exec.so, libwnkernel_exec.so, libwnpe_exec.so,
+ * libwnrealntdll_exec.so, libwrealimage_exec.so and libwnrealinit_exec.so so that Android
  * extracts them as executable files (app data directories are W^X-protected
  * since Android 10).
  */
 final class ProbeRunner {
     static final String TAG = "WinDroidProbe";
     static final String REPORT_FILE = "probe-report.txt";
-    private static final int TIMEOUT_SECONDS = 30;
+    private static final int TIMEOUT_SECONDS = 90;
 
     /** Native probe executables in the order they are run. */
     private static final String[] EXECUTABLES = {
@@ -59,14 +63,16 @@ final class ProbeRunner {
             "libwnpe_exec.so",
             "libwnrealntdll_exec.so",
             "libwrealimage_exec.so",
+            "libwnrealinit_exec.so",
     };
 
     private static final String[] STAGE_TITLES = {
-            "stage 1/5: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
-            "stage 2/5: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
-            "stage 3/5: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
-            "stage 4/5: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run",
-            "stage 5/5: wrealimage - optional user-supplied Windows System32 dir: static API Set / forwarder / relocation / IAT loader validation (no Windows code executed)",
+            "stage 1/6: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
+            "stage 2/6: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+            "stage 3/6: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
+            "stage 4/6: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run",
+            "stage 5/6: wrealimage - optional user-supplied Windows System32 dir: static API Set / forwarder / relocation / IAT loader validation (no Windows code executed)",
+            "stage 6/6: wnrealinit - optional user-supplied Windows tree: real ntdll + kernelbase + kernel32 + ucrtbase + cmd.exe, run `ver` and `dir C:\\` in-process",
     };
 
     static final class Result {
@@ -98,11 +104,17 @@ final class ProbeRunner {
 
         for (int i = 0; i < EXECUTABLES.length; i++) {
             final Stage stage;
+            final File rootTree = new File(context.getFilesDir(), "root");
+            final File treeSystem32 = new File(rootTree, "Windows/System32");
+            final File legacySystem32 = new File(context.getFilesDir(), "system32");
             if (i == 3) {
+                final File treeNtdll = new File(treeSystem32, "ntdll.dll");
+                final File ntdll = treeNtdll.isFile() ? treeNtdll : new File(context.getFilesDir(), "ntdll.dll");
                 stage = runStage(context, EXECUTABLES[i],
-                        new File(context.getFilesDir(), "ntdll.dll").getAbsolutePath());
+                        ntdll.getAbsolutePath());
             } else if (i == 4) {
-                final File system32 = new File(context.getFilesDir(), "system32");
+                final File system32 = new File(legacySystem32, "cmd.exe").isFile()
+                        ? legacySystem32 : treeSystem32;
                 if (new File(system32, "cmd.exe").isFile()) {
                     stage = runStage(context, EXECUTABLES[i], system32.getAbsolutePath(), "cmd.exe");
                 } else {
@@ -110,6 +122,15 @@ final class ProbeRunner {
                     stage.exitCode = 0;
                     stage.passed = true;
                     stage.output = "SKIP (system32/cmd.exe not provided; optional real-image static loader not run)\n";
+                }
+            } else if (i == 5) {
+                if (new File(treeSystem32, "cmd.exe").isFile()) {
+                    stage = runStage(context, EXECUTABLES[i], treeSystem32.getAbsolutePath(), "cmd.exe");
+                } else {
+                    stage = new Stage();
+                    stage.exitCode = 0;
+                    stage.passed = true;
+                    stage.output = "SKIP (files/root/Windows/System32/cmd.exe not provided; optional real cmd.exe execution not run)\n";
                 }
             } else {
                 stage = runStage(context, EXECUTABLES[i]);

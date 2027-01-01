@@ -1,5 +1,6 @@
-# WinDroid host tools: portable wrealinspect and native prototypes wnprobe,
-# wnkernel and wnpe (Linux arm64 / Android arm64-v8a).
+# WinDroid host tools: portable wrealinspect / wrealimage and native probes
+# wnprobe, wnkernel, wnpe, wnrealntdll and wnrealinit (Linux arm64 /
+# Android arm64-v8a).
 #
 # The root CMakeLists.txt adds this directory on every platform. Both programs
 # are AArch64 Linux programs:
@@ -12,9 +13,14 @@
 #                IAT against a synthetic ntdll.dll and enters the PE entry
 #                point; the guest's imported-service calls take the same
 #                seccomp/SIGSYS/NtKernel path end to end.
-# They are therefore built only when the target is AArch64 Linux or Android
-# arm64-v8a; everywhere else configuration succeeds, the targets are skipped
-# with a status message, and Windows MSVC / x86_64 host builds stay green.
+#   * wnrealntdll - rewrites real ntdll service gates in memory and runs a
+#                self-made guest against them.
+#   * wnrealinit  - initializes real Windows user-mode loader state and executes
+#                a user-supplied ARM64 cmd.exe in-process (v0.6.0); samples are
+#                never bundled or downloaded.
+# They are built only when the target is AArch64 Linux or Android arm64-v8a;
+# everywhere else configuration succeeds, these targets are skipped with a
+# status message, and Windows MSVC / x86_64 host builds stay green.
 
 # Portable real-image inspector: reads a Windows ARM64 PE32+ file chosen by the
 # user and prints derived facts using only windroid_core. It never embeds or
@@ -147,3 +153,23 @@ target_include_directories(wnrealntdll PRIVATE
 target_compile_features(wnrealntdll PRIVATE cxx_std_20)
 target_compile_options(wnrealntdll PRIVATE -Wall -Wextra -Wpedantic -fPIE)
 target_link_options(wnrealntdll PRIVATE -pie "-Wl,-z,max-page-size=16384")
+
+# Experimental real-image bootstrap probe: maps a user-supplied ARM64 Windows
+# image closure at its preferred addresses, builds PEB/TEB/process parameters,
+# and enters the real ntdll LdrInitializeThunk under the app-domain trap path.
+enable_language(ASM)
+add_executable(wnrealinit
+    src/wnrealinit.cpp
+    src/guest_memory.cpp
+    src/win_trampoline.S
+    src/seccomp_filter.cpp
+    src/ucontext_bridge.cpp
+)
+target_link_libraries(wnrealinit PRIVATE windroid_core)
+target_include_directories(wnrealinit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests
+)
+target_compile_features(wnrealinit PRIVATE cxx_std_20)
+target_compile_options(wnrealinit PRIVATE -Wall -Wextra -Wpedantic -fPIE)
+target_link_options(wnrealinit PRIVATE -pie "-Wl,-z,max-page-size=16384")

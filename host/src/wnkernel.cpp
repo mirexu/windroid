@@ -441,14 +441,14 @@ int main(int argc, char** argv) {
     const windroid::SyscallEntry* const create_file_entry =
         kernel.syscalls().find("NtCreateFile");
     const bool bind_ok = bind_report.bound == services.size() && bind_report.issues.empty() &&
-                         kernel.syscalls().handler_count() == 26 &&
+        kernel.syscalls().handler_count() == 29 &&
                          kernel.syscalls().bound_count() == services.size() &&
                          close_entry != nullptr &&
                          close_entry->number == kSsnClose &&
                          create_file_entry != nullptr &&
                          create_file_entry->number == kSsnCreateFile &&
                          kernel.syscalls().resolve(kUnboundSsn) == nullptr;
-    check(bind_ok, "bind 13 NT services by name from synthetic PE export stubs (handler_count=26, unbound SSN free)");
+    check(bind_ok, "bind 13 NT services by name from synthetic PE export stubs (handler_count=29, unbound SSN free)");
     if (!bind_ok) {
         std::printf("FAILED (checks=%d failures=%d)\n", check.checks, check.failures);
         return 1;

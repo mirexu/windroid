@@ -158,6 +158,9 @@ struct ViewInfo {
     std::uint64_t size = 0;             // rounded view size in bytes
     std::uint64_t committed_size = 0;   // pagefile views: committed prefix; else == size
     std::uint64_t section_offset = 0;   // byte offset into the section (page aligned)
+    // Initial effective protection at map time. protect_view() updates both
+    // fields to the most recently requested protection; the per-page values in
+    // the AddressSpace are authoritative for access checks and NtQueryVirtualMemory.
     std::uint32_t page_protection = section_abi::kPageNoAccess;  // effective protection
     std::uint32_t requested_protection = section_abi::kPageNoAccess;
     std::uint32_t allocation_type = 0;
@@ -232,9 +235,9 @@ struct MapViewRequest {
 //   read_view / write_view:
 //     address not inside a view / offset+size past the view end -> NOT_MAPPED_VIEW
 //     / INVALID_VIEW_SIZE (a null buffer with non-zero size -> INVALID_PARAMETER);
-//     access not permitted by the view protection, or a range reaching past the
-//     committed prefix of a pagefile view (commit_size, or the whole view when
-//     commit_size was 0) -> ACCESS_VIOLATION.
+//     access not permitted by any page's effective protection, or a range
+//     reaching past the committed prefix of a pagefile view (commit_size, or the
+//     whole view when commit_size was 0) -> ACCESS_VIOLATION.
 //
 // Protection compatibility (view must be allowed by the section protection):
 //   * NOACCESS view is always allowed.
@@ -270,17 +273,23 @@ public:
 
     // Creates a file-backed section over file_bytes[file_offset, file_offset +
     // file_length). file_length == 0 maps to the end of the buffer. The bytes
-    // are copied, so the caller's buffer may be released afterwards. The
-    // resulting section size is the effective length rounded up to the page
-    // size. For SEC_IMAGE the image is validated (page-aligned offset/size and
-    // an "MZ" header are not required yet; only the attributes/protection rules
-    // are enforced) and the section maps as a whole at offset 0. SEC_IMAGE
-    // requires an executable section protection (PAGE_EXECUTE,
-    // PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE or PAGE_EXECUTE_WRITECOPY) and
-    // SEC_IMAGE_NO_EXECUTE requires PAGE_READONLY; anything else yields
-    // INVALID_PAGE_PROTECTION. SEC_NO_CACHE on a non-image file section yields
-    // INVALID_PARAMETER. File/Image sections always accept an explicit SEC_FILE
-    // attribute (it is implied when absent).
+    // are copied, so the caller's buffer may be released afterwards.
+    //
+    // For SEC_FILE the resulting section size is the effective length rounded
+    // up to the page size and the bytes are laid out flat. For SEC_IMAGE the
+    // effective bytes are validated with PeExecutable::parse() and, when they
+    // form a supported PE32+ image, laid out by RVA with PeExecutable::layout():
+    // headers at offset 0, each section's raw bytes at its VirtualAddress and
+    // zero-filled gaps, with the section size being SizeOfImage rounded up to
+    // the page size. The effective file length is still reported as file_size
+    // and file_offset is recorded. Non-PE synthetic image bytes fall back to the
+    // flat layout (effective length rounded to the page). An image section maps
+    // as a whole at offset 0. SEC_IMAGE requires an executable section
+    // protection (PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE or
+    // PAGE_EXECUTE_WRITECOPY) and SEC_IMAGE_NO_EXECUTE requires PAGE_READONLY;
+    // anything else yields INVALID_PAGE_PROTECTION. SEC_NO_CACHE on a non-image
+    // file section yields INVALID_PARAMETER. File/Image sections always accept
+    // an explicit SEC_FILE attribute (it is implied when absent).
     std::uint32_t create_file_section(const std::vector<std::uint8_t>& file_bytes,
                                       std::uint64_t file_offset,
                                       std::uint64_t file_length,
@@ -315,24 +324,68 @@ public:
     // NOT_MAPPED_VIEW when address is not inside a view.
     std::uint32_t query_view(std::uint64_t address, ViewInfo& info) const;
 
+    // Changes the protection of pages inside one live section view. This is
+    // the SectionManager side of NtProtectVirtualMemory on a mapped view:
+    // *base and *size are rounded to the page size, the requested protection
+    // is validated against the section's maximum protection, the per-page
+    // AddressSpace regions are updated, ViewInfo::page_protection and
+    // requested_protection are set to the new protection, and *old_protection
+    // receives the first page's previous effective protection. The per-page
+    // AddressSpace protections are authoritative for later read_view(),
+    // write_view() and NtQueryVirtualMemory calls, so a subrange can carry a
+    // different protection from the rest of the view. A null argument or zero
+    // size yields INVALID_PARAMETER; a range that is not covered by one view
+    // yields NOT_MAPPED_VIEW (or NOT_SUPPORTED when it leaves the view); an
+    // incompatible protection yields SECTION_PROTECTION.
+    //
+    // Data/pagefile-backed sections keep the normal view-protection
+    // compatibility rules; a WRITECOPY/EXECUTE_WRITECOPY section maximum also
+    // permits the corresponding directly-writable protection (ntdll makes image
+    // data pages directly writable) while writes on those views stay private to
+    // the view (copy-on-write origin). Image views accept any valid PAGE_*
+    // protection so the image loader can adjust individual pages after mapping;
+    // an executable protection on a SEC_IMAGE_NO_EXECUTE image yields
+    // SECTION_PROTECTION.
+    std::uint32_t protect_view(std::uint64_t* base, std::uint64_t* size,
+                               std::uint32_t new_protection,
+                               std::uint32_t* old_protection);
+
     // Reports the section behind `section_handle`; INVALID_HANDLE otherwise.
     std::uint32_t query_section(std::uint64_t section_handle, SectionInfo& info) const;
 
-    // Reads/writes the modelled backing store through a view's protections:
+    // Reads/writes the modelled backing store through a view's protections.
+    // Permissions are evaluated per page from the AddressSpace, so pages whose
+    // protection was changed by protect_view() can differ from the rest of the
+    // view:
     //   * READONLY/EXECUTE_READ/READWRITE/EXECUTE_READWRITE and the WRITECOPY
-    //     variants are readable; NOACCESS and EXECUTE-only views are not.
-    //   * READWRITE/EXECUTE_READWRITE write shared section pages directly.
-    //   * WRITECOPY/EXECUTE_WRITECOPY copy the page into the view's private
-    //     pages on first write; other views of the same section keep the
-    //     original contents.
-    //   * EXECUTE/NOACCESS views are not writable; a denied access returns
-    //     ACCESS_VIOLATION and changes nothing.
+    //     variants are readable; NOACCESS and EXECUTE-only pages are not.
+    //   * READWRITE/EXECUTE_READWRITE pages write shared section pages directly,
+    //     except on a view of a WRITECOPY/EXECUTE_WRITECOPY section: those
+    //     keep their copy-on-write origin and always write into the view's
+    //     private pages. A view that already owns a private page keeps writing
+    //     to it.
+    //   * WRITECOPY/EXECUTE_WRITECOPY pages copy the page into the view's
+    //     private pages on first write; other views of the same section keep
+    //     the original contents.
+    //   * EXECUTE/NOACCESS pages are not writable; a denied access returns
+    //     ACCESS_VIOLATION and changes nothing. The whole range is validated
+    //     for readability/writability before any byte is copied.
     // `view_address` is any address inside the view; `offset` is relative to it
     // and the range must stay inside the view. On a pagefile view the range must
     // also stay inside the committed prefix (commit_size, or the whole view when
     // commit_size was 0); anything past it yields ACCESS_VIOLATION.
     std::uint32_t read_view(std::uint64_t view_address, std::uint64_t offset, void* buffer,
                             std::size_t size) const noexcept;
+    // Copies the view's backing bytes without consulting the guest page
+    // protection. Hosts with real page tables use this to materialize views
+    // mapped with PAGE_EXECUTE (or PAGE_NOACCESS before a later protect), where
+    // read_view correctly reports ACCESS_VIOLATION for guest reads.
+    // `view_address` may be any address inside the view (like read_view) and
+    // `offset` is relative to it; the range must stay inside the view and, on a
+    // pagefile view, inside the committed prefix. Bounds and buffer validation
+    // match read_view, but page protections are not consulted.
+    std::uint32_t read_view_backing(std::uint64_t view_address, std::uint64_t offset, void* buffer,
+                                    std::size_t size) const noexcept;
     std::uint32_t write_view(std::uint64_t view_address, std::uint64_t offset,
                              const void* buffer, std::size_t size) noexcept;
 
@@ -364,6 +417,20 @@ private:
 using SectionFileResolver = std::uint32_t (*)(void* context, std::uint64_t file_handle,
                                               std::vector<std::uint8_t>& contents);
 
+// Resolves NtOpenSection for a name relative to a non-null RootDirectory
+// handle. The callback owns any object-directory policy (for example the
+// KnownDlls directory) and returns a section handle on success.
+using SectionOpenResolver = std::uint32_t (*)(void* context, std::uint64_t root_directory,
+                                              std::u16string_view name,
+                                              std::uint32_t desired_access,
+                                              std::uint64_t* handle);
+
+// Notified after NtMapViewOfSection has both installed the view and published
+// its base/size to the caller. A host with real page tables can use this to
+// copy the section's backing bytes into the freshly materialised pages. The
+// view is already committed and no observer failure can roll it back.
+using SectionViewObserver = void (*)(void* context, const ViewInfo& view);
+
 // Options for SectionServices.
 struct SectionServicesOptions {
     // Resolves a guest FileHandle passed to NtCreateSection into file bytes.
@@ -371,6 +438,13 @@ struct SectionServicesOptions {
     // with STATUS_INVALID_HANDLE.
     SectionFileResolver file_resolver = nullptr;
     void* file_resolver_context = nullptr;
+    // When null, opening a section relative to a non-null RootDirectory keeps
+    // answering STATUS_NOT_SUPPORTED.
+    SectionOpenResolver open_resolver = nullptr;
+    void* open_resolver_context = nullptr;
+    // Optional observer invoked after a view has been mapped successfully.
+    SectionViewObserver view_observer = nullptr;
+    void* view_observer_context = nullptr;
 };
 
 // Wiring for the four section system services.

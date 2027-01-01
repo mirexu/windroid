@@ -5,7 +5,7 @@
 // SyscallTable:
 //
 //   NtCreateFile  NtOpenFile  NtReadFile  NtWriteFile
-//   NtQueryInformationFile  NtQueryDirectoryFile  NtClose
+//   NtQueryInformationFile  NtQueryDirectoryFile  NtQueryDirectoryFileEx  NtClose
 //
 // Two backends ship with it:
 //   * MemoryFileBackend    - a pure in-memory tree (no host files at all).
@@ -49,11 +49,14 @@
 //   NtCreateFile         [8] CreateOptions, [9] EaBuffer, [10] EaLength
 //   NtQueryDirectoryFile [8] ReturnSingleEntry, [9] FileName (PUNICODE_STRING),
 //                        [10] RestartScan
+//   NtQueryDirectoryFileEx [8] QueryFlags (SL_RESTART_SCAN=1,
+//                          SL_RETURN_SINGLE_ENTRY=2), [9] FileName (PUNICODE_STRING)
 // When no reader is installed (or the reader reports the slot unavailable,
 // e.g. sp == 0) the documented defaults apply:
 //   NtCreateFile         CreateOptions = 0, EaBuffer = EaLength = 0
 //   NtQueryDirectoryFile ReturnSingleEntry = FALSE, FileName = NULL,
 //                        RestartScan = FALSE
+//   NtQueryDirectoryFileEx QueryFlags = 0, FileName = NULL
 // With a reader installed, a non-zero EaBuffer/EaLength is rejected with
 // STATUS_NOT_SUPPORTED instead of being ignored. The extended arguments of
 // NtReadFile/NtWriteFile (Key, [9]) are not read at all: they are documented as
@@ -75,7 +78,7 @@
 // IOSB and NTSTATUS
 // ---------------------------------------------------------------------------
 // NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtQueryInformationFile/
-// NtQueryDirectoryFile take an IO_STATUS_BLOCK pointer (Status u32 at offset 0,
+// NtQueryDirectoryFile/NtQueryDirectoryFileEx take an IO_STATUS_BLOCK pointer (Status u32 at offset 0,
 // Information u64 at offset 8). If the IOSB pointer is NULL the call returns
 // STATUS_ACCESS_VIOLATION without touching anything. Once the IOSB pointer is
 // non-NULL, every return path writes {Status, Information} to it, including
@@ -518,7 +521,7 @@ public:
     // `drive` must be 'A'..'Z' (lower-case accepted); any other value is ignored.
     void set_default_drive(char drive) noexcept;
 
-    // Registers the seven handlers by export name. Returns how many were newly
+    // Registers the eight handlers by export name. Returns how many were newly
     // registered (0 if this table already had all of them).
     std::size_t register_handlers(SyscallTable& table) noexcept;
 
@@ -549,6 +552,11 @@ public:
     // Handle table introspection (tests and kernel diagnostics).
     std::size_t open_handle_count() const noexcept;
     bool handle_is_open(std::uint64_t handle) const noexcept;
+    // Reads the full contents of an open non-directory file, independent of
+    // its current position. Used by hosts that wire NtCreateSection's
+    // FileHandle to this file service table.
+    std::uint32_t read_file_contents(std::uint64_t handle,
+                                     std::vector<std::uint8_t>& contents) const noexcept;
 
     // Closes every open handle. Also done by the destructor.
     void close_all() noexcept;
@@ -561,11 +569,16 @@ public:
     std::uint64_t nt_write_file(SyscallCall& call) noexcept;
     std::uint64_t nt_query_information_file(SyscallCall& call) noexcept;
     std::uint64_t nt_query_directory_file(SyscallCall& call) noexcept;
+    std::uint64_t nt_query_directory_file_ex(SyscallCall& call) noexcept;
     std::uint64_t nt_close(SyscallCall& call) noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t query_directory_impl(std::uint64_t handle, std::uint64_t iosb_ptr,
+                                       std::uint64_t buffer, std::uint32_t length,
+                                       std::uint32_t info_class, bool return_single,
+                                       std::uint64_t file_name_ptr, bool restart) noexcept;
 };
 
 // Ready-made ExtendedArgumentReader for kernels that expose TrapFrame::sp.

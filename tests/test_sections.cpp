@@ -34,6 +34,7 @@ constexpr std::uint16_t kSsnCreateSection = 0x20;
 constexpr std::uint16_t kSsnOpenSection = 0x21;
 constexpr std::uint16_t kSsnMapView = 0x22;
 constexpr std::uint16_t kSsnUnmapView = 0x23;
+constexpr std::uint16_t kSsnProtectVirtualMemory = 0x24;
 
 constexpr std::uint32_t encode_svc(std::uint16_t service) {
     return 0xD4000001u | (static_cast<std::uint32_t>(service) << 5);
@@ -66,6 +67,24 @@ std::vector<std::uint8_t> make_pattern(std::size_t size, std::uint8_t seed) {
     for (std::size_t i = 0; i < size; ++i) {
         out[i] = static_cast<std::uint8_t>(seed + ((i * 7u + 3u) % 251u));
     }
+    return out;
+}
+
+// Real PE32+ ARM64 bytes from the shared fixture (same bytes the loader tests
+// use), as the std::uint8_t vector SectionManager::create_file_section expects.
+std::vector<std::uint8_t> make_test_pe_bytes() {
+    std::vector<std::byte> raw = make_test_pe();
+    // make_test_pe() targets export-table parsing and leaves the .rdata section
+    // header without IMAGE_SCN_MEM_EXECUTE, which PeExecutable::parse rejects
+    // for a non-zero entry point. Mark the section CODE|EXECUTE|READ so the same
+    // fixture is also a loadable image for the SEC_IMAGE layout tests.
+    const std::uint32_t executable_section = 0x60000020u;
+    for (int i = 0; i < 4; ++i) {
+        raw[kSectionTableOffset + 36 + static_cast<std::size_t>(i)] =
+            std::byte{static_cast<unsigned char>((executable_section >> (8 * i)) & 0xFFu)};
+    }
+    std::vector<std::uint8_t> out(raw.size());
+    std::memcpy(out.data(), raw.data(), raw.size());
     return out;
 }
 
@@ -142,6 +161,7 @@ struct ServiceEnv {
             {"NtOpenSection", kSsnOpenSection},
             {"NtMapViewOfSection", kSsnMapView},
             {"NtUnmapViewOfSection", kSsnUnmapView},
+            {"NtProtectVirtualMemory", kSsnProtectVirtualMemory},
         };
         const auto image = make_service_image(exports, "ntdll.dll");
         WD_CHECK(image.has_value());
@@ -193,6 +213,24 @@ std::uint32_t svc_unmap(ServiceEnv& env, std::uint64_t base,
                         std::uint64_t process = kCurrentProcessHandle) {
     const std::array<std::uint64_t, 8> args = {process, base, 0, 0, 0, 0, 0, 0};
     return invoke(env.kernel, kSsnUnmapView, args);
+}
+
+// NtProtectVirtualMemory(CurrentProcess, &base, &size, new_protection,
+// &old_protection): writes the rounded base/size and the old protection back
+// through the guest pointers.
+std::uint32_t svc_protect(ServiceEnv& env, std::uint64_t& base, std::uint64_t& size,
+                          std::uint32_t new_protection, std::uint32_t* old_protection,
+                          std::uint64_t process = kCurrentProcessHandle) {
+    const std::array<std::uint64_t, 8> args = {
+        process,
+        addr_of(&base),
+        addr_of(&size),
+        new_protection,
+        old_protection == nullptr ? std::uint64_t{0} : addr_of(old_protection),
+        0,
+        0,
+        0};
+    return invoke(env.kernel, kSsnProtectVirtualMemory, args);
 }
 
 // ===========================================================================
@@ -1870,7 +1908,7 @@ WD_TEST(section_service_kernel_registers_and_binds_sections) {
             WD_CHECK(entry->handler != nullptr);
         }
     }
-    WD_CHECK_EQ(env.kernel.syscalls().handler_count(), std::size_t(26));
+    WD_CHECK_EQ(env.kernel.syscalls().handler_count(), std::size_t(29));
 
     // guest_sp == 0: create/open/unmap work (they need no stack arguments) but
     // NtMapViewOfSection cannot read AllocationType/Win32Protect from the stack.
@@ -2716,6 +2754,902 @@ WD_TEST(section_service_unmap_and_process_handle) {
     WD_CHECK_EQ(svc_unmap(env, base), kStatusSuccess);
     WD_CHECK_EQ(manager.section_count(), 0u);
     WD_CHECK_EQ(manager.view_count(), 0u);
+}
+
+// ===========================================================================
+// SEC_IMAGE: real PE32+ layout (PeExecutable::parse/layout) and protect_view()
+// ===========================================================================
+
+WD_TEST(section_image_pe_layout_places_sections_by_rva) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::vector<std::uint8_t> file = make_test_pe_bytes();
+    WD_CHECK_EQ(file.size(), static_cast<std::size_t>(kFileSize));
+
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageExecuteRead, abi::kSecImage,
+                                            &handle),
+                kStatusSuccess);
+    SectionInfo section;
+    WD_CHECK_EQ(manager.query_section(handle, section), kStatusSuccess);
+    WD_CHECK_EQ(section.kind, SectionKind::Image);
+    WD_CHECK_EQ(section.maximum_size, 0x5000ull);
+    WD_CHECK_EQ(section.file_size, 0x1200ull);
+    WD_CHECK_EQ(section.file_offset, 0ull);
+    WD_CHECK_EQ(section.page_protection, kPageExecuteRead);
+
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageExecuteRead), &view), kStatusSuccess);
+    WD_CHECK_EQ(view.size, 0x5000ull);
+    WD_CHECK_EQ(view.page_protection, kPageExecuteRead);
+    WD_CHECK_EQ(view.section_offset, 0ull);
+
+    // Read the whole image: headers at RVA 0, .rdata raw bytes at RVA 0x1000,
+    // zero-filled gaps between the headers and the section and after the raw
+    // bytes up to SizeOfImage.
+    std::vector<std::uint8_t> image(0x5000, 0xCD);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, image.data(), image.size()),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(image.data(), file.data(), 0x200));
+    WD_CHECK(bytes_equal(image.data() + 0x1000, file.data() + 0x200, 0x1000));
+    WD_CHECK(bytes_equal(image.data() + kExportRva, file.data() + kExportDirectoryRaw,
+                         kExportSize));
+    bool gap_zero = true;
+    for (std::size_t i = 0x200; i < 0x1000; ++i) {
+        if (image[i] != 0) {
+            gap_zero = false;
+        }
+    }
+    WD_CHECK(gap_zero);
+    bool tail_zero = true;
+    for (std::size_t i = 0x2000; i < 0x5000; ++i) {
+        if (image[i] != 0) {
+            tail_zero = false;
+        }
+    }
+    WD_CHECK(tail_zero);
+
+    // The export stub at RVA 0x1300 ("svc #42" followed by ret) is visible at
+    // its RVA, i.e. the section's raw bytes arrived at VirtualAddress 0x1000.
+    std::uint8_t stub[4] = {};
+    WD_CHECK_EQ(manager.read_view(view.base_address, kRvaAlpha, stub, sizeof(stub)),
+                kStatusSuccess);
+    for (std::size_t i = 0; i < sizeof(stub); ++i) {
+        WD_CHECK_EQ(stub[i], file[kCodeRaw + i]);
+    }
+    WD_CHECK_EQ(stub[3], 0xD4u);  // ARM64 SVC encoding
+
+    // The whole image is committed as MEM_IMAGE with the section protection.
+    MemoryInfo memory;
+    WD_CHECK_EQ(space.query(view.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.state, RegionState::Commit);
+    WD_CHECK_EQ(memory.type, kMemImage);
+    WD_CHECK_EQ(memory.region_size, 0x5000ull);
+    WD_CHECK_EQ(memory.protection, kPageExecuteRead);
+
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+}
+
+WD_TEST(section_image_pe_layout_differs_from_flat_file_section) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::vector<std::uint8_t> file = make_test_pe_bytes();
+
+    // Same bytes as SEC_FILE: flat copy, size = file length rounded to a page.
+    std::uint64_t flat_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageReadOnly, abi::kSecFile,
+                                            &flat_handle),
+                kStatusSuccess);
+    SectionInfo flat_section;
+    WD_CHECK_EQ(manager.query_section(flat_handle, flat_section), kStatusSuccess);
+    WD_CHECK_EQ(flat_section.kind, SectionKind::File);
+    WD_CHECK_EQ(flat_section.maximum_size, 0x2000ull);
+    WD_CHECK_EQ(flat_section.file_size, 0x1200ull);
+    ViewInfo flat_view;
+    WD_CHECK_EQ(manager.map_view(request_for(flat_handle, kPageReadOnly), &flat_view),
+                kStatusSuccess);
+    WD_CHECK_EQ(flat_view.size, 0x2000ull);
+    std::vector<std::uint8_t> flat(0x2000, 0xCD);
+    WD_CHECK_EQ(manager.read_view(flat_view.base_address, 0, flat.data(), flat.size()),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(flat.data(), file.data(), 0x1200));
+    // Flat at 0x1000 is the file's own byte 0x1000, not the RVA 0x1000 section
+    // bytes that the image layout places there.
+    WD_CHECK_EQ(flat[0x1000], file[0x1000]);
+    WD_CHECK(flat[0x1000] != file[kCodeRaw]);
+
+    // SEC_IMAGE over a non-zero file_offset parses the effective slice only.
+    std::vector<std::uint8_t> prefixed(0x200, 0xEE);
+    prefixed.insert(prefixed.end(), file.begin(), file.end());
+    std::uint64_t image_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(prefixed, 0x200, 0, kPageExecuteRead,
+                                            abi::kSecImage, &image_handle),
+                kStatusSuccess);
+    SectionInfo image_section;
+    WD_CHECK_EQ(manager.query_section(image_handle, image_section), kStatusSuccess);
+    WD_CHECK_EQ(image_section.kind, SectionKind::Image);
+    WD_CHECK_EQ(image_section.maximum_size, 0x5000ull);
+    WD_CHECK_EQ(image_section.file_size, 0x1200ull);
+    WD_CHECK_EQ(image_section.file_offset, 0x200ull);
+    ViewInfo image_view;
+    WD_CHECK_EQ(manager.map_view(request_for(image_handle, kPageExecuteRead), &image_view),
+                kStatusSuccess);
+    std::uint8_t first[2] = {};
+    WD_CHECK_EQ(manager.read_view(image_view.base_address, 0, first, sizeof(first)),
+                kStatusSuccess);
+    WD_CHECK_EQ(first[0], file[0]);
+    WD_CHECK_EQ(first[1], file[1]);
+    std::uint8_t stub[4] = {};
+    WD_CHECK_EQ(manager.read_view(image_view.base_address, kRvaBeta, stub, sizeof(stub)),
+                kStatusSuccess);
+    for (std::size_t i = 0; i < sizeof(stub); ++i) {
+        WD_CHECK_EQ(stub[i], file[kCodeRaw + 0x50 + i]);
+    }
+    WD_CHECK_EQ(manager.unmap_view(image_view.base_address), kStatusSuccess);
+
+    // Truncated PE bytes (headers only, no section table) are not a supported
+    // image: the image section falls back to the flat layout.
+    std::vector<std::uint8_t> truncated(file.begin(), file.begin() + 0x200);
+    std::uint64_t fallback_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(truncated, 0, 0, kPageExecuteRead,
+                                            abi::kSecImage, &fallback_handle),
+                kStatusSuccess);
+    SectionInfo fallback_section;
+    WD_CHECK_EQ(manager.query_section(fallback_handle, fallback_section), kStatusSuccess);
+    WD_CHECK_EQ(fallback_section.kind, SectionKind::Image);
+    WD_CHECK_EQ(fallback_section.maximum_size, 0x1000ull);
+    WD_CHECK_EQ(fallback_section.file_size, 0x200ull);
+    ViewInfo fallback_view;
+    WD_CHECK_EQ(manager.map_view(request_for(fallback_handle, kPageExecuteRead),
+                                 &fallback_view),
+                kStatusSuccess);
+    std::vector<std::uint8_t> fallback(0x1000, 0xCD);
+    WD_CHECK_EQ(manager.read_view(fallback_view.base_address, 0, fallback.data(),
+                                  fallback.size()),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(fallback.data(), truncated.data(), truncated.size()));
+    bool fallback_tail_zero = true;
+    for (std::size_t i = 0x200; i < 0x1000; ++i) {
+        if (fallback[i] != 0) {
+            fallback_tail_zero = false;
+        }
+    }
+    WD_CHECK(fallback_tail_zero);
+
+    WD_CHECK_EQ(manager.unmap_view(flat_view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(fallback_view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(flat_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(image_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(fallback_handle), kStatusSuccess);
+}
+
+WD_TEST(section_protect_view_validates_and_updates_page_ranges) {
+    AddressSpace space;
+    SectionManager manager(space);
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_pagefile_section(kPageReadWrite, 0x4000, 0, &handle),
+                kStatusSuccess);
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadWrite), &view), kStatusSuccess);
+    WD_CHECK_EQ(view.size, 0x4000ull);
+    WD_CHECK_EQ(view.committed_size, 0x4000ull);
+
+    // Subrange protection: base+0x1000, size 0x1234 rounds to pages 1..2.
+    std::uint64_t base = view.base_address + kPage;
+    std::uint64_t size = 0x1234;
+    std::uint32_t old = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old), kStatusSuccess);
+    WD_CHECK_EQ(base, view.base_address + kPage);
+    WD_CHECK_EQ(size, 2 * kPage);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    ViewInfo info;
+    WD_CHECK_EQ(manager.query_view(view.base_address, info), kStatusSuccess);
+    WD_CHECK_EQ(info.page_protection, kPageReadOnly);
+    WD_CHECK_EQ(info.requested_protection, kPageReadOnly);
+
+    // The AddressSpace now carries three regions: RW page 0, RO pages 1..2,
+    // RW page 3. MemoryInfo reports each page's effective protection.
+    MemoryInfo page;
+    WD_CHECK_EQ(space.query(view.base_address, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadWrite);
+    WD_CHECK_EQ(page.region_size, kPage);
+    WD_CHECK_EQ(page.type, kMemMapped);
+    WD_CHECK_EQ(page.state, RegionState::Commit);
+    WD_CHECK_EQ(space.query(view.base_address + kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadOnly);
+    WD_CHECK_EQ(page.region_size, 2 * kPage);
+    WD_CHECK_EQ(space.query(view.base_address + 2 * kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadOnly);
+    WD_CHECK_EQ(page.region_size, 2 * kPage);
+    WD_CHECK_EQ(space.query(view.base_address + 3 * kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadWrite);
+    WD_CHECK_EQ(page.region_size, kPage);
+
+    // Guest accesses follow the per-page protections.
+    const std::uint8_t pattern[4] = {0x21, 0x22, 0x23, 0x24};
+    std::uint8_t probe[8] = {};
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, pattern, sizeof(pattern)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.write_view(view.base_address + kPage, 0, pattern, sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + 2 * kPage, 0, pattern,
+                                   sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + 3 * kPage, 0, pattern,
+                                   sizeof(pattern)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    for (std::uint8_t byte : probe) {
+        WD_CHECK_EQ(byte, 0u);
+    }
+    // A write starting on the writable page 0 and ending on the read-only
+    // page 1 is denied before any byte changes.
+    WD_CHECK_EQ(manager.write_view(view.base_address + kPage - 2, 0, pattern,
+                                   sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage - 2, 0, probe, 2),
+                kStatusSuccess);
+    WD_CHECK_EQ(probe[0], 0u);
+    WD_CHECK_EQ(probe[1], 0u);
+
+    // Unaligned base rounds down, small size rounds up; old is the first page.
+    base = view.base_address + 0x105;
+    size = 0x10;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old), kStatusSuccess);
+    WD_CHECK_EQ(base, view.base_address);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, pattern, sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+
+    // Protecting the whole view back to READWRITE restores one merged region;
+    // the old protection is page 0's current value (NOACCESS).
+    base = view.base_address;
+    size = view.size;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(base, view.base_address);
+    WD_CHECK_EQ(size, view.size);
+    WD_CHECK_EQ(old, kPageNoAccess);
+    WD_CHECK_EQ(space.query(view.base_address + 3 * kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadWrite);
+    WD_CHECK_EQ(page.region_size, view.size);
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, pattern, sizeof(pattern)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+
+    // A single page can be made NOACCESS: reads, writes and zero-length probes
+    // on that page fail, while its neighbours keep working.
+    base = view.base_address + kPage;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + kPage, 0, pattern,
+                                   sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage, 0, nullptr, 0),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + kPage, 0, nullptr, 0),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(view.base_address + 2 * kPage, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+
+    // Whole-view READONLY and back; old protection tracks the first page.
+    base = view.base_address;
+    size = view.size;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(space.query(view.base_address + 3 * kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadOnly);
+    WD_CHECK_EQ(page.region_size, view.size);
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, pattern, sizeof(pattern)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadOnly);
+
+    // Argument validation: null pointers, zero size, invalid protection.
+    base = view.base_address;
+    size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(nullptr, &size, kPageReadOnly, &old),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.protect_view(&base, nullptr, kPageReadOnly, &old),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, nullptr),
+                kStatusInvalidParameter);
+    std::uint64_t zero_size = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &zero_size, kPageReadOnly, &old),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, 0x1234u, &old),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(base, view.base_address);
+    WD_CHECK_EQ(size, kPage);
+
+    // Addresses outside any view are NOT_MAPPED_VIEW; ranges leaving the view
+    // are NOT_SUPPORTED; neither changes the view or the caller's values.
+    base = view.base_address - kGran;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old),
+                kStatusNotMappedView);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    base = view.base_address + 3 * kPage;
+    size = 2 * kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old),
+                kStatusNotSupported);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(base, view.base_address + 3 * kPage);
+    WD_CHECK_EQ(size, 2 * kPage);
+    WD_CHECK_EQ(space.query(view.base_address + 3 * kPage, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadWrite);
+
+    // A READONLY view of a READWRITE section may be reprotected to any
+    // protection compatible with the section's maximum (READWRITE), including
+    // directly writable, but never to an executable protection because the
+    // section is not executable. The failed request reports SECTION_PROTECTION
+    // and leaves the view, AddressSpace and *old untouched.
+    ViewInfo ro;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &ro), kStatusSuccess);
+    base = ro.base_address;
+    size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteRead, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(base, ro.base_address);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(space.query(ro.base_address, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadOnly);
+    // READWRITE is compatible with the READWRITE section maximum.
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadOnly);
+    WD_CHECK_EQ(base, ro.base_address);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(space.query(ro.base_address, page), kStatusSuccess);
+    WD_CHECK_EQ(page.protection, kPageReadWrite);
+    std::uint8_t patched[4] = {0x11, 0x22, 0x33, 0x44};
+    WD_CHECK_EQ(manager.write_view(ro.base_address, 0, patched, sizeof(patched)),
+                kStatusSuccess);
+    // NOACCESS is always allowed on a normal section.
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(manager.read_view(ro.base_address, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+
+    WD_CHECK_EQ(manager.unmap_view(ro.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
+}
+
+WD_TEST(section_protect_view_keeps_writecopy_views_private) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::vector<std::uint8_t> file = make_pattern(2 * static_cast<std::size_t>(kPage), 0x30);
+
+    // File-backed WRITECOPY section: shared pages hold the file bytes; WRITECOPY
+    // and READONLY views are allowed.
+    std::uint64_t wc_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageWriteCopy, abi::kSecFile,
+                                            &wc_handle),
+                kStatusSuccess);
+    ViewInfo wc;
+    ViewInfo ro;
+    WD_CHECK_EQ(manager.map_view(request_for(wc_handle, kPageWriteCopy), &wc),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.map_view(request_for(wc_handle, kPageReadOnly), &ro),
+                kStatusSuccess);
+
+    const std::uint8_t patch1[4] = {0xA1, 0xA2, 0xA3, 0xA4};
+    const std::uint8_t patch2[4] = {0xB1, 0xB2, 0xB3, 0xB4};
+    std::uint8_t probe[4] = {};
+    // Baseline: a WRITECOPY write is private, READONLY sees the file.
+    WD_CHECK_EQ(manager.write_view(wc.base_address, 0, patch1, sizeof(patch1)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(wc.base_address, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch1, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(ro.base_address, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data(), sizeof(probe)));
+    WD_CHECK_EQ(manager.write_view(ro.base_address, 0, patch1, sizeof(patch1)),
+                kStatusAccessViolation);
+
+    // The WRITECOPY section maximum permits making the page directly writable
+    // (the loader does this for image data pages) ...
+    std::uint64_t base = wc.base_address;
+    std::uint64_t size = kPage;
+    std::uint32_t old = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(base, wc.base_address);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(old, kPageWriteCopy);
+    MemoryInfo memory;
+    WD_CHECK_EQ(space.query(wc.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadWrite);
+    WD_CHECK_EQ(memory.type, kMemMapped);
+    WD_CHECK_EQ(memory.region_size, kPage);
+    ViewInfo wc_info;
+    WD_CHECK_EQ(manager.query_view(wc.base_address, wc_info), kStatusSuccess);
+    WD_CHECK_EQ(wc_info.page_protection, kPageReadWrite);
+    // ... but the view keeps its copy-on-write origin: every write on it stays
+    // private and never reaches the shared page or the READONLY view.
+    WD_CHECK_EQ(manager.write_view(wc.base_address, 8, patch2, sizeof(patch2)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(wc.base_address, 8, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch2, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(ro.base_address, 8, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 8, sizeof(probe)));
+
+    // A second WRITECOPY view made directly writable gets its own private page.
+    ViewInfo wc2;
+    WD_CHECK_EQ(manager.map_view(request_for(wc_handle, kPageWriteCopy), &wc2),
+                kStatusSuccess);
+    base = wc2.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageWriteCopy);
+    const std::uint8_t patch3[4] = {0xC1, 0xC2, 0xC3, 0xC4};
+    WD_CHECK_EQ(manager.write_view(wc2.base_address, 16, patch3, sizeof(patch3)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(wc2.base_address, 16, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch3, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(wc.base_address, 16, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 16, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(ro.base_address, 16, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 16, sizeof(probe)));
+
+    // A READONLY view of a WRITECOPY section can be made directly writable as
+    // well; its writes also stay private to that view.
+    base = ro.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadOnly);
+    const std::uint8_t patch4[4] = {0xD1, 0xD2, 0xD3, 0xD4};
+    WD_CHECK_EQ(manager.write_view(ro.base_address, 24, patch4, sizeof(patch4)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(ro.base_address, 24, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch4, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(wc.base_address, 24, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 24, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(wc2.base_address, 24, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 24, sizeof(probe)));
+
+    // NOACCESS still governs a directly-writable page.
+    base = wc.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(manager.write_view(wc.base_address, 0, patch1, sizeof(patch1)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(wc.base_address, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+
+    // EXECUTE_WRITECOPY section maximum: after EXECUTE_READWRITE, writes on the
+    // EWC view stay private while an EXECUTE_READ view keeps the file bytes.
+    std::uint64_t ewc_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageExecuteWriteCopy, abi::kSecFile,
+                                            &ewc_handle),
+                kStatusSuccess);
+    ViewInfo ewc;
+    ViewInfo er;
+    WD_CHECK_EQ(manager.map_view(request_for(ewc_handle, kPageExecuteWriteCopy), &ewc),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.map_view(request_for(ewc_handle, kPageExecuteRead), &er),
+                kStatusSuccess);
+    base = ewc.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteReadWrite, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteWriteCopy);
+    const std::uint8_t patch5[4] = {0xE1, 0xE2, 0xE3, 0xE4};
+    WD_CHECK_EQ(manager.write_view(ewc.base_address, 32, patch5, sizeof(patch5)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(ewc.base_address, 32, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch5, sizeof(probe)));
+    WD_CHECK_EQ(manager.read_view(er.base_address, 32, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 32, sizeof(probe)));
+
+    WD_CHECK_EQ(manager.unmap_view(wc.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(wc2.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(ro.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(ewc.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(er.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(wc_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(ewc_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
+}
+
+WD_TEST(section_protect_view_adjusts_image_pages) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::vector<std::uint8_t> file = make_test_pe_bytes();
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageExecuteRead, abi::kSecImage,
+                                            &handle),
+                kStatusSuccess);
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageExecuteRead), &view),
+                kStatusSuccess);
+    WD_CHECK_EQ(view.size, 0x5000ull);
+
+    // The image loader maps the whole image with the section protection, then
+    // adjusts pages: the code page (RVA 0x1000) becomes directly writable and
+    // the headers page becomes READONLY.
+    std::uint64_t base = view.base_address + kPage;
+    std::uint64_t size = kPage;
+    std::uint32_t old = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteReadWrite, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+    base = view.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+
+    MemoryInfo memory;
+    WD_CHECK_EQ(space.query(view.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    WD_CHECK_EQ(memory.type, kMemImage);
+    WD_CHECK_EQ(memory.region_size, kPage);
+    WD_CHECK_EQ(space.query(view.base_address + kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageExecuteReadWrite);
+    WD_CHECK_EQ(memory.type, kMemImage);
+    WD_CHECK_EQ(memory.region_size, kPage);
+    WD_CHECK_EQ(space.query(view.base_address + 2 * kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageExecuteRead);
+    WD_CHECK_EQ(memory.type, kMemImage);
+    WD_CHECK_EQ(memory.region_size, 3 * kPage);
+
+    const std::uint8_t patch[4] = {0x77, 0x66, 0x55, 0x44};
+    std::uint8_t probe[4] = {};
+    // Headers are read-only; the code page is writable; untouched pages keep
+    // EXECUTE_READ (readable, not writable).
+    WD_CHECK_EQ(manager.write_view(view.base_address + 0x40, 0, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address + 0x40, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, file.data() + 0x40, sizeof(probe)));
+    WD_CHECK_EQ(manager.write_view(view.base_address, kRvaAlpha, patch, sizeof(patch)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(view.base_address, kRvaAlpha, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch, sizeof(probe)));
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0x2000, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + 2 * kPage, 0, patch,
+                                   sizeof(patch)),
+                kStatusAccessViolation);
+    // A write crossing from the read-only headers into the writable code page
+    // is denied before any byte changes.
+    WD_CHECK_EQ(manager.write_view(view.base_address + kPage - 2, 0, patch,
+                                   sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address + kPage - 2, 0, probe, 2),
+                kStatusSuccess);
+    WD_CHECK_EQ(probe[0], 0u);
+    WD_CHECK_EQ(probe[1], 0u);
+
+    // Make the code page NOACCESS: guest reads/writes fail, but the host-facing
+    // backing read still returns the bytes and accepts any address inside the
+    // view.
+    base = view.base_address + kPage;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteReadWrite);
+    std::uint8_t backing[4] = {};
+    WD_CHECK_EQ(manager.read_view(view.base_address + kRvaAlpha, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.write_view(view.base_address + kRvaAlpha, 0, patch,
+                                   sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address + kRvaAlpha, 0, backing,
+                                          sizeof(backing)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(backing, patch, sizeof(backing)));
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address, kRvaAlpha, backing,
+                                          sizeof(backing)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(backing, patch, sizeof(backing)));
+
+    // EXECUTE-only page: guest reads are denied, backing reads still work.
+    base = view.base_address + 2 * kPage;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecute, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+    WD_CHECK_EQ(manager.read_view(view.base_address + 2 * kPage, 0, probe, sizeof(probe)),
+                kStatusAccessViolation);
+    std::uint8_t zero_backing[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address + 0x2000, 0, zero_backing,
+                                          sizeof(zero_backing)),
+                kStatusSuccess);
+    for (std::uint8_t byte : zero_backing) {
+        WD_CHECK_EQ(byte, 0u);
+    }
+    // Backing bounds and buffer validation match read_view.
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address, view.size, backing, 1),
+                kStatusInvalidViewSize);
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address, 0, nullptr, 1),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address - kPage, 0, backing, 1),
+                kStatusNotMappedView);
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address + view.size, 0, backing, 1),
+                kStatusNotMappedView);
+
+    // Host-style whole-image materialization sees the RVA layout plus the
+    // protected-page writes.
+    std::vector<std::uint8_t> whole(0x5000, 0xCD);
+    WD_CHECK_EQ(manager.read_view_backing(view.base_address, 0, whole.data(), whole.size()),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(whole.data(), file.data(), 0x200));
+    std::vector<std::uint8_t> expected_page(file.begin() + 0x200, file.begin() + 0x1200);
+    std::memcpy(expected_page.data() + (kRvaAlpha - 0x1000), patch, sizeof(patch));
+    WD_CHECK(bytes_equal(whole.data() + 0x1000, expected_page.data(), expected_page.size()));
+    WD_CHECK(bytes_equal(whole.data() + kRvaAlpha, patch, sizeof(patch)));
+
+    // Image views accept executable protections (the loader may mark a page).
+    base = view.base_address + 3 * kPage;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteReadWrite, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+    WD_CHECK_EQ(manager.write_view(view.base_address + 3 * kPage, 0, patch,
+                                   sizeof(patch)),
+                kStatusSuccess);
+
+    // SEC_IMAGE_NO_EXECUTE: execute protections are rejected by protect_view()
+    // and leave *old and the page untouched; non-execute protections work.
+    std::uint64_t noexec_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(file, 0, 0, kPageReadOnly,
+                                            abi::kSecImageNoExecute, &noexec_handle),
+                kStatusSuccess);
+    ViewInfo noexec_view;
+    WD_CHECK_EQ(manager.map_view(request_for(noexec_handle, kPageReadOnly), &noexec_view),
+                kStatusSuccess);
+    base = noexec_view.base_address + kPage;
+    size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteRead, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteReadWrite, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecute, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteWriteCopy, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(space.query(noexec_view.base_address + kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadOnly);
+    WD_CHECK_EQ(manager.write_view(noexec_view.base_address, kRvaAlpha, patch,
+                                   sizeof(patch)),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.read_view(noexec_view.base_address, kRvaAlpha, probe,
+                                  sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch, sizeof(probe)));
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteRead, &old),
+                kStatusSectionProtection);
+
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(noexec_view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(noexec_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
+}
+
+WD_TEST(section_protect_view_ntprotect_routing) {
+    ServiceEnv env;
+    SectionManager& manager = env.services.manager();
+    AddressSpace& space = env.kernel.address_space();
+
+    std::uint64_t handle = 0;
+    std::uint64_t max_size = 0x3000;
+    WD_CHECK_EQ(svc_create(env, addr_of(&handle), addr_of(&max_size), kPageReadWrite, 0, 0, 0),
+                kStatusSuccess);
+    std::uint64_t base = 0;
+    std::uint64_t view_size = 0;
+    std::uint64_t offset = 0;
+    WD_CHECK_EQ(svc_map(env, handle, base, view_size, &offset, abi::kMemCommit,
+                        kPageReadWrite),
+                kStatusSuccess);
+    WD_CHECK_EQ(view_size, 0x3000ull);
+    WD_CHECK_EQ(manager.view_count(), 1u);
+
+    // NtProtectVirtualMemory(page 1, PAGE_READONLY) routes into protect_view().
+    std::uint64_t region_base = base + kPage;
+    std::uint64_t region_size = kPage;
+    std::uint32_t old = 0;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageReadOnly, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(region_base, base + kPage);
+    WD_CHECK_EQ(region_size, kPage);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    MemoryInfo memory;
+    WD_CHECK_EQ(space.query(base + kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.state, RegionState::Commit);
+    WD_CHECK_EQ(memory.type, kMemMapped);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    ViewInfo view_info;
+    WD_CHECK_EQ(manager.query_view(base, view_info), kStatusSuccess);
+    WD_CHECK_EQ(view_info.page_protection, kPageReadOnly);
+    WD_CHECK_EQ(view_info.requested_protection, kPageReadOnly);
+    const std::uint8_t patch[4] = {0x11, 0x22, 0x33, 0x44};
+    std::uint8_t probe[4] = {};
+    WD_CHECK_EQ(manager.write_view(base, 0, patch, sizeof(patch)), kStatusSuccess);
+    WD_CHECK_EQ(manager.write_view(base + kPage, 0, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(base + kPage, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+    for (std::uint8_t byte : probe) {
+        WD_CHECK_EQ(byte, 0u);
+    }
+    WD_CHECK_EQ(manager.read_view(base + 2 * kPage, 0, probe, sizeof(probe)),
+                kStatusSuccess);
+
+    // Unaligned base rounds down, small size rounds up; *old is page 0's value.
+    region_base = base + 3;
+    region_size = 2;
+    old = 0;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageReadOnly, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(region_base, base);
+    WD_CHECK_EQ(region_size, kPage);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(manager.write_view(base, 0, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(base, 0, probe, sizeof(probe)), kStatusSuccess);
+
+    // Incompatible protection (the pagefile section is not executable) is
+    // rejected by protect_view() and leaves guest values and pages untouched.
+    region_base = base + kPage;
+    region_size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageExecuteRead, &old),
+                kStatusSectionProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(region_base, base + kPage);
+    WD_CHECK_EQ(region_size, kPage);
+    WD_CHECK_EQ(space.query(base + kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+
+    // A range that leaves the view is NOT_SUPPORTED and changes nothing.
+    region_base = base + 2 * kPage;
+    region_size = 2 * kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageNoAccess, &old),
+                kStatusNotSupported);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    WD_CHECK_EQ(region_base, base + 2 * kPage);
+    WD_CHECK_EQ(region_size, 2 * kPage);
+    WD_CHECK_EQ(space.query(base + 2 * kPage, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadWrite);
+
+    // AddressSpace::protect() still refuses view ranges; protect_view() is the
+    // only path that changes view protections.
+    std::uint64_t direct_base = base;
+    std::uint64_t direct_size = kPage;
+    std::uint32_t direct_old = 0;
+    WD_CHECK_EQ(space.protect(&direct_base, &direct_size, kPageNoAccess, &direct_old),
+                kStatusNotSupported);
+
+    // Private committed memory keeps using AddressSpace::protect().
+    std::uint64_t private_base = 0;
+    std::uint64_t private_size = 2 * kPage;
+    WD_CHECK_EQ(space.allocate(&private_base, &private_size, abi::kMemReserve | abi::kMemCommit,
+                               kPageReadWrite),
+                kStatusSuccess);
+    WD_CHECK_EQ(private_size, 2 * kPage);
+    region_base = private_base + 0x123;
+    region_size = 0x10;
+    old = 0;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageReadOnly, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(region_base, private_base);
+    WD_CHECK_EQ(region_size, kPage);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(space.query(private_base, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    WD_CHECK_EQ(memory.type, kMemPrivate);
+
+    // Private-path errors are preserved: below minimum_address and free gaps.
+    region_base = 0;
+    region_size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageNoAccess, &old),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    region_base = private_base + private_size;
+    region_size = kPage;
+    old = 0xDEADBEEFu;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageNoAccess, &old),
+                kStatusNotCommitted);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+
+    WD_CHECK_EQ(svc_unmap(env, base), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+
+    // End-to-end image view: SEC_IMAGE through the resolver, mapped
+    // EXECUTE_READ, then NtProtectVirtualMemory makes one page writable.
+    ResolverState state;
+    state.bytes = make_test_pe_bytes();
+    SectionServicesOptions options;
+    options.file_resolver = &resolver_callback;
+    options.file_resolver_context = &state;
+    ServiceEnv image_env(options);
+    SectionManager& image_manager = image_env.services.manager();
+    std::uint64_t image_handle = 0;
+    WD_CHECK_EQ(svc_create(image_env, addr_of(&image_handle), 0, kPageExecuteRead,
+                           abi::kSecImage, 0, 7),
+                kStatusSuccess);
+    SectionInfo image_section;
+    WD_CHECK_EQ(image_manager.query_section(image_handle, image_section), kStatusSuccess);
+    WD_CHECK_EQ(image_section.kind, SectionKind::Image);
+    WD_CHECK_EQ(image_section.maximum_size, 0x5000ull);
+    WD_CHECK_EQ(image_section.file_size, 0x1200ull);
+    std::uint64_t image_base = 0;
+    std::uint64_t image_view_size = 0;
+    std::uint64_t image_offset = 0;
+    WD_CHECK_EQ(svc_map(image_env, image_handle, image_base, image_view_size, &image_offset,
+                        abi::kMemCommit, kPageExecuteRead),
+                kStatusSuccess);
+    WD_CHECK_EQ(image_view_size, 0x5000ull);
+    region_base = image_base + kPage;
+    region_size = kPage;
+    old = 0;
+    WD_CHECK_EQ(svc_protect(image_env, region_base, region_size, kPageExecuteReadWrite,
+                            &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+    WD_CHECK_EQ(image_manager.write_view(image_base, kRvaAlpha, patch, sizeof(patch)),
+                kStatusSuccess);
+    WD_CHECK_EQ(image_manager.read_view(image_base, kRvaAlpha, probe, sizeof(probe)),
+                kStatusSuccess);
+    WD_CHECK(bytes_equal(probe, patch, sizeof(probe)));
+    WD_CHECK_EQ(image_manager.write_view(image_base, 0, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(image_env.kernel.address_space().query(image_base + kPage, memory),
+                kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageExecuteReadWrite);
+    WD_CHECK_EQ(memory.type, kMemImage);
+    // The headers page can be made READONLY through the same routing.
+    region_base = image_base;
+    region_size = kPage;
+    WD_CHECK_EQ(svc_protect(image_env, region_base, region_size, kPageReadOnly, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(old, kPageExecuteRead);
+    WD_CHECK_EQ(image_manager.write_view(image_base, 0, patch, sizeof(patch)),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(svc_unmap(image_env, image_base), kStatusSuccess);
+    WD_CHECK_EQ(image_manager.close_handle(image_handle), kStatusSuccess);
+    WD_CHECK_EQ(image_manager.section_count(), 0u);
+    WD_CHECK_EQ(image_manager.view_count(), 0u);
 }
 
 }  // namespace

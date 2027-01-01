@@ -68,6 +68,12 @@ public:
     // was added; a duplicate (even with a different handler) returns false.
     bool register_handler(std::string_view name, SyscallHandler handler);
 
+    // Replaces the handler of an already registered service. Intended for
+    // hosts that wrap a built-in handler (for example reference-counted
+    // NtClose). Must be called before bind_image; otherwise already bound
+    // SSNs keep the previous handler. Returns false when `name` is unknown.
+    bool replace_handler(std::string_view name, SyscallHandler handler);
+
     // Binds handlers to the SVC immediates of matching exports in `image`.
     // `module_name` is recorded on entries for diagnostics ("ntdll.dll",
     // "win32u.dll"). Safe to call repeatedly with the same image.

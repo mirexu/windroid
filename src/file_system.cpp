@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -1729,6 +1731,12 @@ std::uint64_t NtFileServices::Impl::open_common(SyscallCall& call, bool creating
     if (status != kStatusSuccess) {
         return finish_iosb(iosb_ptr, status, 0);
     }
+    if (std::getenv("WN_DBG_FILE") != nullptr) {
+        std::fprintf(stderr, "[DBGFILE] %s access=0x%x name='%s' root=0x%llx\n",
+                     creating ? "NtCreateFile" : "NtOpenFile", desired_access,
+                     attributes.object_name.c_str(),
+                     static_cast<unsigned long long>(attributes.root_directory));
+    }
 
     std::uint32_t file_attributes = 0;
     std::uint32_t share_access = 0;
@@ -1801,6 +1809,10 @@ std::uint64_t NtFileServices::Impl::open_common(SyscallCall& call, bool creating
     ResolvedPath resolved;
     status = backend.resolve(path, resolved);
     if (status != kStatusSuccess) {
+        if (std::getenv("WN_DBG_FILE") != nullptr) {
+            std::fprintf(stderr, "[DBGFILE] resolve failed status=0x%x\n",
+                         static_cast<unsigned>(status));
+        }
         return finish_iosb(iosb_ptr, status, 0);
     }
 
@@ -1914,6 +1926,12 @@ std::uint64_t trampoline_query_directory_file(SyscallCall& call) noexcept {
                                : static_cast<std::uint64_t>(kStatusNotImplemented);
 }
 
+std::uint64_t trampoline_query_directory_file_ex(SyscallCall& call) noexcept {
+    NtFileServices* services = g_active_services;
+    return services != nullptr ? services->nt_query_directory_file_ex(call)
+                               : static_cast<std::uint64_t>(kStatusNotImplemented);
+}
+
 std::uint64_t trampoline_close(SyscallCall& call) noexcept {
     NtFileServices* services = g_active_services;
     return services != nullptr ? services->nt_close(call)
@@ -1995,6 +2013,7 @@ std::size_t NtFileServices::register_handlers(SyscallTable& table) noexcept {
         {"NtWriteFile", &trampoline_write_file},
         {"NtQueryInformationFile", &trampoline_query_information_file},
         {"NtQueryDirectoryFile", &trampoline_query_directory_file},
+        {"NtQueryDirectoryFileEx", &trampoline_query_directory_file_ex},
         {"NtClose", &trampoline_close},
     };
     std::size_t added = 0;
@@ -2024,6 +2043,49 @@ std::size_t NtFileServices::open_handle_count() const noexcept { return impl_->h
 
 bool NtFileServices::handle_is_open(std::uint64_t handle) const noexcept {
     return impl_->handles.find(handle) != impl_->handles.end();
+}
+
+std::uint32_t NtFileServices::read_file_contents(
+    std::uint64_t handle, std::vector<std::uint8_t>& contents) const noexcept {
+    const auto found = impl_->handles.find(handle);
+    if (found == impl_->handles.end() || found->second == nullptr ||
+        found->second->file == nullptr) {
+        return kStatusInvalidHandle;
+    }
+    const Impl::OpenFile& open = *found->second;
+    FileStat stat;
+    std::uint32_t status = open.file->stat(stat);
+    if (status != kStatusSuccess) {
+        return status;
+    }
+    if (stat.is_directory) {
+        return kStatusInvalidParameter;
+    }
+    // Open-file contents can be large images; guard the allocation against
+    // absurd host sizes while keeping real Windows ARM64 images comfortably
+    // inside the bound.
+    constexpr std::uint64_t kMaxSnapshotBytes = 1ull << 30;
+    if (stat.size > kMaxSnapshotBytes) {
+        return kStatusInvalidParameter;
+    }
+    contents.clear();
+    contents.resize(static_cast<std::size_t>(stat.size));
+    std::size_t total = 0;
+    while (total < contents.size()) {
+        std::size_t got = 0;
+        status = open.file->read(total, reinterpret_cast<std::byte*>(contents.data() + total),
+                                 contents.size() - total, got);
+        if (status != kStatusSuccess) {
+            contents.clear();
+            return status;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += got;
+    }
+    contents.resize(total);
+    return kStatusSuccess;
 }
 
 void NtFileServices::close_all() noexcept { impl_->handles.clear(); }
@@ -2354,11 +2416,29 @@ std::uint64_t NtFileServices::nt_query_information_file(SyscallCall& call) noexc
 }
 
 std::uint64_t NtFileServices::nt_query_directory_file(SyscallCall& call) noexcept {
-    const std::uint64_t handle = call.arguments[0];
-    const std::uint64_t iosb_ptr = call.arguments[4];
-    const std::uint64_t buffer = call.arguments[5];
-    const std::uint32_t length = static_cast<std::uint32_t>(call.arguments[6]);
-    const std::uint32_t info_class = static_cast<std::uint32_t>(call.arguments[7]);
+    return query_directory_impl(call.arguments[0], call.arguments[4], call.arguments[5],
+                                static_cast<std::uint32_t>(call.arguments[6]),
+                                static_cast<std::uint32_t>(call.arguments[7]),
+                                impl_->ext(8, 0) != 0, impl_->ext(9, 0),
+                                impl_->ext(10, 0) != 0);
+}
+
+std::uint64_t NtFileServices::nt_query_directory_file_ex(SyscallCall& call) noexcept {
+    // NtQueryDirectoryFileEx uses 10 arguments: x0..x7 plus stack slots
+    // [8] QueryFlags (SL_RESTART_SCAN=1, SL_RETURN_SINGLE_ENTRY=2) and
+    // [9] FileName. Unlike NtQueryDirectoryFile there is no separate
+    // RestartScan boolean.
+    const std::uint64_t flags = impl_->ext(8, 0);
+    return query_directory_impl(call.arguments[0], call.arguments[4], call.arguments[5],
+                                static_cast<std::uint32_t>(call.arguments[6]),
+                                static_cast<std::uint32_t>(call.arguments[7]),
+                                (flags & 2u) != 0, impl_->ext(9, 0), (flags & 1u) != 0);
+}
+
+std::uint64_t NtFileServices::query_directory_impl(
+    std::uint64_t handle, std::uint64_t iosb_ptr, std::uint64_t buffer, std::uint32_t length,
+    std::uint32_t info_class, bool return_single, std::uint64_t file_name_ptr,
+    bool restart) noexcept {
 
     if (iosb_ptr == 0) {
         return kStatusAccessViolation;
@@ -2374,16 +2454,12 @@ std::uint64_t NtFileServices::nt_query_directory_file(SyscallCall& call) noexcep
     if (!access_can_read(open.access)) {
         return finish_iosb(iosb_ptr, kStatusAccessDenied, 0);
     }
-    if (info_class != 1 && info_class != 3) {
+    if (info_class != 1 && info_class != 2 && info_class != 3) {
         return finish_iosb(iosb_ptr, kStatusInvalidInfoClass, 0);
     }
     if (buffer == 0) {
         return finish_iosb(iosb_ptr, kStatusAccessViolation, 0);
     }
-
-    const bool return_single = impl_->ext(8, 0) != 0;
-    const std::uint64_t file_name_ptr = impl_->ext(9, 0);
-    const bool restart = impl_->ext(10, 0) != 0;
 
     std::string pattern;
     bool pattern_present = false;
@@ -2407,7 +2483,8 @@ std::uint64_t NtFileServices::nt_query_directory_file(SyscallCall& call) noexcep
     }
 
     const bool both = (info_class == 3);
-    const std::size_t fixed = both ? 94 : 64;
+    const bool full = (info_class == 2);
+    const std::size_t fixed = both ? 94 : (full ? 68 : 64);
     std::vector<std::byte> out;
     std::size_t previous_offset = 0;
     std::size_t last_end = 0;
@@ -2452,9 +2529,11 @@ std::uint64_t NtFileServices::nt_query_directory_file(SyscallCall& call) noexcep
                                     : entry.stat.attributes;
         put_u32(out.data(), offset + 56, attributes);
         put_u32(out.data(), offset + 60, static_cast<std::uint32_t>(name.size()));
-        if (both) {
+        if (full || both) {
             put_u32(out.data(), offset + 64, 0);  // EaSize
-            out[offset + 68] = std::byte{0};      // ShortNameLength; ShortName stays zeroed
+            if (both) {
+                out[offset + 68] = std::byte{0};  // ShortNameLength; ShortName stays zeroed
+            }
         }
         if (!name.empty()) {
             std::memcpy(out.data() + offset + fixed, name.data(), name.size());

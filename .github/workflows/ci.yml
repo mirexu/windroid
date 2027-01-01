@@ -75,8 +75,14 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
 
-      - name: Build wnprobe, wnkernel, wnpe, wnrealntdll and wrealimage
-        run: cmake --build build-linux-arm64 --target wnprobe wnkernel wnpe wnrealntdll wrealimage --parallel
+      - name: Build wnprobe, wnkernel, wnpe, wnrealntdll, wrealimage and wnrealinit
+        run: cmake --build build-linux-arm64 --target wnprobe wnkernel wnpe wnrealntdll wrealimage wnrealinit --parallel
+
+      # wnrealinit links and compiles on Linux arm64, but real execution needs
+      # user-supplied Microsoft images, which are neither downloaded nor
+      # embedded in CI. Verify the target was produced without running it.
+      - name: Verify wnrealinit builds without bundled Windows images
+        run: test -x ./build-linux-arm64/host/wnrealinit
 
       - name: Run wnprobe
         run: ./build-linux-arm64/host/wnprobe

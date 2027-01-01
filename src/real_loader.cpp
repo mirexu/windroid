@@ -224,7 +224,15 @@ bool RealModuleLoader::find_free_base(std::uint64_t preferred, std::uint32_t siz
         }
         return false;
     };
-    if (preferred != 0 && preferred <= kMaxUserAddress - size && !overlaps(preferred)) {
+    const std::uint64_t limit = options_.max_load_address == 0
+                                    ? kMaxUserAddress
+                                    : (options_.max_load_address < kMaxUserAddress
+                                           ? options_.max_load_address
+                                           : kMaxUserAddress);
+    if (size > limit) {
+        return false;
+    }
+    if (preferred != 0 && preferred <= limit - size && !overlaps(preferred)) {
         base_out = preferred;
         return true;
     }
@@ -235,7 +243,7 @@ bool RealModuleLoader::find_free_base(std::uint64_t preferred, std::uint32_t siz
     std::uint64_t candidate =
         (options_.fallback_base_start + 0xFFFFull) & ~0xFFFFull;
     for (std::uint32_t i = 0; i < (1u << 22); ++i) {
-        if (candidate > kMaxUserAddress - size) {
+        if (candidate > limit - size) {
             return false;
         }
         if (!overlaps(candidate)) {

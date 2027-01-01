@@ -268,6 +268,19 @@ struct FileHarness {
         return services.nt_query_directory_file(call);
     }
 
+    u64 query_dir_ex(u64 target, void* buffer, u32 length, u32 info_class, u32 flags = 0,
+                     const GuestUnicodeString* pattern = nullptr) {
+        begin_call();
+        ext.set(flags, pattern != nullptr ? addr_of(*pattern) : 0);
+        SyscallCall call;
+        call.arguments[0] = target;
+        call.arguments[4] = addr_of(iosb);
+        call.arguments[5] = buffer != nullptr ? addr_of_ptr(buffer) : 0;
+        call.arguments[6] = length;
+        call.arguments[7] = info_class;
+        return services.nt_query_directory_file_ex(call);
+    }
+
     u64 close(u64 target) {
         begin_call();
         SyscallCall call;
@@ -349,14 +362,13 @@ struct DirRecord {
     std::size_t offset = 0;
 };
 
-std::vector<DirRecord> parse_directory(const std::byte* buffer, std::size_t info_bytes, bool both,
-                                       bool& well_formed) {
+std::vector<DirRecord> parse_directory_fixed(const std::byte* buffer, std::size_t info_bytes,
+                                             std::size_t fixed, bool& well_formed) {
     well_formed = false;
     std::vector<DirRecord> records;
     if (info_bytes == 0) {
         return records;
     }
-    const std::size_t fixed = both ? 94 : 64;
     std::size_t offset = 0;
     bool terminated = false;
     while (records.size() < 64) {
@@ -388,6 +400,11 @@ std::vector<DirRecord> parse_directory(const std::byte* buffer, std::size_t info
     }
     well_formed = terminated;
     return records;
+}
+
+std::vector<DirRecord> parse_directory(const std::byte* buffer, std::size_t info_bytes, bool both,
+                                       bool& well_formed) {
+    return parse_directory_fixed(buffer, info_bytes, both ? 94 : 64, well_formed);
 }
 
 void check_names(const std::vector<DirRecord>& records, std::initializer_list<const char16_t*> expected) {
@@ -2123,10 +2140,88 @@ WD_TEST(files_query_directory_both_and_errors) {
 
     // --- error classes for query directory ---
     std::memset(buffer, 0, sizeof(buffer));
-    const u32 bad_classes[] = {0, 2, 4, 12, 37, 999};
+    const u32 bad_classes[] = {0, 4, 12, 37, 999};
     for (const u32 bad_class : bad_classes) {
         st = h.query_dir(handle, buffer, sizeof(buffer), bad_class);
         check_result(h, st, windroid::kStatusInvalidInfoClass, 0);
+    }
+
+    // --- NtQueryDirectoryFileEx and FileFullDirectoryInformation ---
+    // QueryFlags = SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY returns one
+    // record per call, independent of the old boolean stack arguments.
+    const u32 restart_single = 0x1u | 0x2u;
+    std::memset(buffer, 0xCC, sizeof(buffer));
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 3, restart_single, &star.name);
+    check_result(h, st, windroid::kStatusSuccess, 96);
+    records = parse_directory(buffer, static_cast<std::size_t>(h.iosb.information), true, well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u"."});
+
+    // QueryFlags = SL_RETURN_SINGLE_ENTRY only: continue from the cursor.
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 3, 0x2u);
+    check_result(h, st, windroid::kStatusSuccess, 98);
+    records = parse_directory(buffer, static_cast<std::size_t>(h.iosb.information), true, well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u".."});
+
+    // FileFullDirectoryInformation (class 2): fixed part 68 bytes, EaSize at
+    // +64, FileName at +68, no ShortName fields.
+    std::memset(buffer, 0xCC, sizeof(buffer));
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 2, restart_single, &star.name);
+    check_result(h, st, windroid::kStatusSuccess, 70);
+    records = parse_directory_fixed(buffer, static_cast<std::size_t>(h.iosb.information), 68,
+                                    well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u"."});
+    WD_CHECK_EQ(u32_at(buffer, 64), u32{0});  // EaSize
+    WD_CHECK_EQ(utf16_at(buffer + 68, 2), std::u16string(u"."));
+    WD_CHECK_EQ(buffer[70], std::byte{0xCC});  // no overrun past Information
+
+    // QueryFlags = SL_RESTART_SCAN alone with a wildcard returns every record.
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 2, 0x1u, &star.name);
+    check_result(h, st, windroid::kStatusSuccess, h.iosb.information);
+    records = parse_directory_fixed(buffer, static_cast<std::size_t>(h.iosb.information), 68,
+                                    well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u".", u"..", u"file.txt", u"folder"});
+    if (records.size() == 4) {
+        // "." 68+2=70 -> aligned 72; ".." 68+4=72; "file.txt" 68+16=84 -> 88;
+        // "folder" 68+12=80. Information = 72 + 72 + 88 + 80 = 312.
+        WD_CHECK_EQ(records[0].offset, std::size_t{0});
+        WD_CHECK_EQ(records[0].next_offset, u32{72});
+        WD_CHECK_EQ(records[1].offset, std::size_t{72});
+        WD_CHECK_EQ(records[1].next_offset, u32{72});
+        WD_CHECK_EQ(records[2].offset, std::size_t{144});
+        WD_CHECK_EQ(records[2].next_offset, u32{88});
+        WD_CHECK_EQ(records[3].offset, std::size_t{232});
+        WD_CHECK_EQ(records[3].next_offset, u32{0});
+        WD_CHECK_EQ(h.iosb.information, u64{312});
+        WD_CHECK_EQ(utf16_at(buffer + 232 + 68, 12), std::u16string(u"folder"));
+    }
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 2, 0);
+    check_result(h, st, windroid::kStatusNoMoreFiles, 0);
+
+    // A later restart with a name filter drops the previous cursor/pattern.
+    GuestPattern file_only_ex(u"file.txt");
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 3, restart_single, &file_only_ex.name);
+    check_result(h, st, windroid::kStatusSuccess, 110);
+    records = parse_directory(buffer, static_cast<std::size_t>(h.iosb.information), true, well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u"file.txt"});
+
+    // Unsupported information classes and stack arguments are validated.
+    st = h.query_dir_ex(handle, buffer, sizeof(buffer), 4, restart_single);
+    check_result(h, st, windroid::kStatusInvalidInfoClass, 0);
+    {
+        SyscallCall call;
+        call.arguments[0] = handle;
+        call.arguments[4] = 0;
+        call.arguments[5] = addr_of_ptr(buffer);
+        call.arguments[6] = sizeof(buffer);
+        call.arguments[7] = 1;
+        h.ext.set(0x2);
+        WD_CHECK_EQ(h.services.nt_query_directory_file_ex(call),
+                    expected_status(windroid::kStatusAccessViolation));
     }
 
     // Buffer too small for even the first record.
@@ -2904,17 +2999,17 @@ WD_TEST(files_syscall_table_svc_end_to_end) {
     NtFileServices services;
     services.add_backend(std::move(backend));
     const std::size_t registered = services.register_handlers(table);
-    WD_CHECK_EQ(registered, std::size_t{7});
-    WD_CHECK_EQ(table.handler_count(), std::size_t{7});
+    WD_CHECK_EQ(registered, std::size_t{8});
+    WD_CHECK_EQ(table.handler_count(), std::size_t{8});
     // Registering a second time adds nothing.
     WD_CHECK_EQ(services.register_handlers(table), std::size_t{0});
-    WD_CHECK_EQ(table.handler_count(), std::size_t{7});
+    WD_CHECK_EQ(table.handler_count(), std::size_t{8});
 
     // Permuted service numbers so nothing can rely on a fixed SSN layout.
     const std::vector<windroid::test_fixture::ServiceExport> exports = {
         {"NtCreateFile", 7},      {"NtOpenFile", 3},  {"NtReadFile", 5},
         {"NtWriteFile", 2},       {"NtQueryInformationFile", 6},
-        {"NtQueryDirectoryFile", 4}, {"NtClose", 1},
+        {"NtQueryDirectoryFile", 4}, {"NtQueryDirectoryFileEx", 8}, {"NtClose", 1},
     };
     const auto image = windroid::test_fixture::make_service_image(exports, "ntdll.dll");
     WD_CHECK(image.has_value());
@@ -2922,9 +3017,9 @@ WD_TEST(files_syscall_table_svc_end_to_end) {
         return;
     }
     const windroid::BindReport report = table.bind_image(*image, "ntdll.dll");
-    WD_CHECK_EQ(report.bound, std::size_t{7});
+    WD_CHECK_EQ(report.bound, std::size_t{8});
     WD_CHECK_EQ(report.issues.size(), std::size_t{0});
-    WD_CHECK_EQ(table.bound_count(), std::size_t{7});
+    WD_CHECK_EQ(table.bound_count(), std::size_t{8});
     // Handlers are registered under their export names; binding attaches numbers.
     WD_CHECK(table.find("NtCreateFile") != nullptr);
     WD_CHECK(table.find("NtOpenFile") != nullptr);
@@ -2932,6 +3027,7 @@ WD_TEST(files_syscall_table_svc_end_to_end) {
     WD_CHECK(table.find("NtWriteFile") != nullptr);
     WD_CHECK(table.find("NtQueryInformationFile") != nullptr);
     WD_CHECK(table.find("NtQueryDirectoryFile") != nullptr);
+    WD_CHECK(table.find("NtQueryDirectoryFileEx") != nullptr);
     WD_CHECK(table.find("NtClose") != nullptr);
 
     SvcTrap trap(table);
@@ -3127,13 +3223,38 @@ WD_TEST(files_syscall_table_svc_end_to_end) {
     WD_CHECK_EQ(iosb.status, windroid::kStatusNoMoreFiles);
     WD_CHECK_EQ(iosb.information, u64{0});
 
+    // --- NtQueryDirectoryFileEx (SSN 8): QueryFlags from stack[0] ---
+    // SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY resets the scan and reports
+    // exactly one entry; stack[1] is the optional FileName pattern.
+    stack[0] = 0x1 | 0x2;
+    stack[1] = 0;
+    frame.x[0] = dir_handle;
+    frame.x[1] = 0;
+    frame.x[2] = 0;
+    frame.x[3] = 0;
+    frame.x[4] = addr_of(iosb);
+    frame.x[5] = addr_of_ptr(dir_buffer);
+    frame.x[6] = sizeof(dir_buffer);
+    frame.x[7] = 3;
+    out = trap.dispatch(frame, encode_svc(8));
+    WD_CHECK(out.dispatched);
+    WD_CHECK(out.entry != nullptr && out.entry->name == "NtQueryDirectoryFileEx");
+    WD_CHECK_EQ(out.result, expected_status(windroid::kStatusSuccess));
+    WD_CHECK_EQ(frame.pc, u64{0x402C});
+    WD_CHECK_EQ(iosb.status, windroid::kStatusSuccess);
+    WD_CHECK_EQ(iosb.information, u64{96});
+    records = parse_directory(dir_buffer, static_cast<std::size_t>(iosb.information), true,
+                              well_formed);
+    WD_CHECK(well_formed);
+    check_names(records, {u"."});
+
     // --- NtClose (SSN 1) ---
     frame.x[0] = handle;
     out = trap.dispatch(frame, encode_svc(1));
     WD_CHECK(out.dispatched);
     WD_CHECK(out.entry != nullptr && out.entry->name == "NtClose");
     WD_CHECK_EQ(out.result, expected_status(windroid::kStatusSuccess));
-    WD_CHECK_EQ(frame.pc, u64{0x402C});
+    WD_CHECK_EQ(frame.pc, u64{0x4030});
     WD_CHECK(!services.handle_is_open(handle));
     WD_CHECK(services.handle_is_open(dir_handle));
     // Double close reports an invalid handle.
@@ -3159,7 +3280,7 @@ WD_TEST(files_trampoline_requires_activation) {
     auto memory = std::make_unique<MemoryFileBackend>('C');
     WD_CHECK_EQ(memory->add_file("x.txt", "x"), windroid::kStatusSuccess);
     services.add_backend(std::move(memory));
-    WD_CHECK_EQ(services.register_handlers(table), std::size_t{7});
+    WD_CHECK_EQ(services.register_handlers(table), std::size_t{8});
 
     const std::vector<windroid::test_fixture::ServiceExport> close_only = {{"NtClose", 9}};
     const auto close_image = windroid::test_fixture::make_service_image(close_only, "ntdll.dll");
@@ -3599,6 +3720,442 @@ WD_TEST(files_handle_table_lifecycle) {
         WD_CHECK_EQ(plain.open_handle_count(), std::size_t{0});
         WD_CHECK(plain.extended_argument_reader() == nullptr);
         WD_CHECK(plain.extended_argument_reader_context() == nullptr);
+    }
+}
+
+// ===========================================================================
+// read_file_contents: full-file snapshot for section materialization
+// ===========================================================================
+
+std::vector<std::uint8_t> bytes_of(std::string_view text) {
+    std::vector<std::uint8_t> out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        out.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+WD_TEST(files_read_file_contents_snapshot_and_position) {
+    auto backend = std::make_unique<MemoryFileBackend>('C');
+    MemoryFileBackend& memory = *backend;
+    WD_CHECK_EQ(memory.add_directory("dir"), windroid::kStatusSuccess);
+    WD_CHECK_EQ(memory.add_file("dir/data.bin", "0123456789"), windroid::kStatusSuccess);
+    WD_CHECK_EQ(memory.add_file("empty.bin", ""), windroid::kStatusSuccess);
+    FileHarness h(std::move(backend));
+    const u32 share = windroid::kFileShareAll;
+    const u32 sync = windroid::kFileSynchronousIoNonAlert;
+    const u64 opened = static_cast<u64>(OpenResult::Opened);
+    const std::vector<std::uint8_t> sentinel = {0xAA, 0xBB};
+
+    auto query_position = [&h](u64 target) -> u64 {
+        std::byte position_buffer[8] = {};
+        const u64 query_status = h.query_info(target, position_buffer, sizeof(position_buffer), 14);
+        WD_CHECK_EQ(query_status, expected_status(windroid::kStatusSuccess));
+        WD_CHECK_EQ(h.iosb.status, windroid::kStatusSuccess);
+        WD_CHECK_EQ(h.iosb.information, u64{8});
+        return u64_at(position_buffer, 0);
+    };
+
+    // Handles that were never opened are invalid; failed lookups leave the
+    // caller's vector untouched.
+    std::vector<std::uint8_t> snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(0, snapshot), windroid::kStatusInvalidHandle);
+    WD_CHECK_EQ(h.services.read_file_contents(0x100, snapshot), windroid::kStatusInvalidHandle);
+    WD_CHECK(snapshot == sentinel);
+
+    // Directory handles are not files: INVALID_PARAMETER, vector untouched.
+    GuestPath dir_path(u"\\??\\C:\\dir");
+    u64 st = h.open(dir_path, windroid::kFileGenericRead, share, sync | windroid::kFileDirectoryFile);
+    check_result(h, st, windroid::kStatusSuccess, opened);
+    const u64 dir_handle = h.handle;
+    WD_CHECK_EQ(h.services.read_file_contents(dir_handle, snapshot), windroid::kStatusInvalidParameter);
+    WD_CHECK(snapshot == sentinel);
+    WD_CHECK_EQ(h.close(dir_handle), expected_status(windroid::kStatusSuccess));
+
+    // Open a regular file and advance its current position to 4.
+    GuestPath file_path(u"\\??\\C:\\dir\\data.bin");
+    st = h.open(file_path, windroid::kFileGenericRead, share, sync);
+    check_result(h, st, windroid::kStatusSuccess, opened);
+    const u64 file = h.handle;
+    char prefix[8] = {};
+    st = h.read(file, prefix, 4, nullptr);
+    check_result(h, st, windroid::kStatusSuccess, 4);
+    WD_CHECK_EQ(std::string(prefix, 4), std::string("0123"));
+
+    // The snapshot returns the whole file and does not move the position.
+    snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(file, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of("0123456789"));
+    WD_CHECK_EQ(query_position(file), u64{4});
+
+    // A read through the service resumes at the untouched position 4.
+    char rest[16] = {};
+    st = h.read(file, rest, sizeof(rest), nullptr);
+    check_result(h, st, windroid::kStatusSuccess, 6);
+    WD_CHECK_EQ(std::string(rest, 6), std::string("456789"));
+    WD_CHECK_EQ(query_position(file), u64{10});
+    snapshot.clear();
+    WD_CHECK_EQ(h.services.read_file_contents(file, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of("0123456789"));
+
+    // Explicit-offset reads never move the position either.
+    std::int64_t offset6 = 6;
+    char middle[4] = {};
+    st = h.read(file, middle, 2, &offset6);
+    check_result(h, st, windroid::kStatusSuccess, 2);
+    WD_CHECK_EQ(std::string(middle, 2), std::string("67"));
+    WD_CHECK_EQ(query_position(file), u64{10});
+    snapshot.clear();
+    WD_CHECK_EQ(h.services.read_file_contents(file, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of("0123456789"));
+
+    // Closing invalidates the hook as well; the vector is left untouched.
+    WD_CHECK_EQ(h.close(file), expected_status(windroid::kStatusSuccess));
+    snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(file, snapshot), windroid::kStatusInvalidHandle);
+    WD_CHECK(snapshot == sentinel);
+
+    // The hook is a kernel-side snapshot: it needs no read-data access on the
+    // handle (metadata-only opens are enough for section materialization).
+    st = h.open(file_path, 0, share, sync);
+    check_result(h, st, windroid::kStatusSuccess, opened);
+    const u64 metadata_only = h.handle;
+    snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(metadata_only, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of("0123456789"));
+    WD_CHECK_EQ(query_position(metadata_only), u64{0});
+    char denied[4] = {};
+    st = h.read(metadata_only, denied, 1, nullptr);
+    check_result(h, st, windroid::kStatusAccessDenied, 0);
+    WD_CHECK_EQ(h.close(metadata_only), expected_status(windroid::kStatusSuccess));
+
+    // An empty file produces an empty vector on success (old contents cleared).
+    GuestPath empty_path(u"\\??\\C:\\empty.bin");
+    st = h.open(empty_path, windroid::kFileGenericRead, share, sync);
+    check_result(h, st, windroid::kStatusSuccess, opened);
+    const u64 empty_file = h.handle;
+    snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(empty_file, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot.empty());
+    WD_CHECK_EQ(h.close(empty_file), expected_status(windroid::kStatusSuccess));
+    snapshot = sentinel;
+    WD_CHECK_EQ(h.services.read_file_contents(empty_file, snapshot), windroid::kStatusInvalidHandle);
+    WD_CHECK(snapshot == sentinel);
+}
+
+WD_TEST(files_read_file_contents_host_backend) {
+    TempDir temp;
+    auto backend = std::make_unique<HostDirectoryBackend>(temp.path);
+    WD_CHECK(backend->valid());
+    FileHarness h(std::move(backend));
+    constexpr u32 kRW = windroid::kFileGenericRead | windroid::kFileGenericWrite;
+    const u32 share = windroid::kFileShareRead | windroid::kFileShareWrite;
+    const u32 sync = windroid::kFileSynchronousIoNonAlert;
+    const std::string payload = std::string("host snapshot") + '\0' + "payload";
+    const std::string direct_payload = std::string("direct") + '\0' + "bytes";
+
+    GuestPath payload_path(u"\\??\\C:\\snapshot.bin");
+    u64 st = h.create(payload_path, kRW, share, windroid::kFileCreate, sync);
+    check_result(h, st, windroid::kStatusSuccess, static_cast<u64>(OpenResult::Created));
+    const u64 writer = h.handle;
+    st = h.write(writer, payload.data(), static_cast<u32>(payload.size()), nullptr);
+    check_result(h, st, windroid::kStatusSuccess, payload.size());
+    WD_CHECK_EQ(host_read_file(temp.path / "snapshot.bin"), payload);
+
+    // The writer's position is now at EOF (payload.size()). A second handle
+    // opened case-insensitively starts at position 0 and is advanced to 5.
+    GuestPath upper_path(u"\\??\\C:\\SNAPSHOT.BIN");
+    st = h.open(upper_path, windroid::kFileGenericRead, share, sync);
+    check_result(h, st, windroid::kStatusSuccess, static_cast<u64>(OpenResult::Opened));
+    const u64 reader = h.handle;
+    char head[8] = {};
+    st = h.read(reader, head, 5, nullptr);
+    check_result(h, st, windroid::kStatusSuccess, 5);
+    WD_CHECK_EQ(std::string(head, 5), std::string("host "));
+
+    // Snapshot through the reader: full bytes, position still 5.
+    std::vector<std::uint8_t> snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(reader, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of(payload));
+    std::byte position_buffer[8] = {};
+    st = h.query_info(reader, position_buffer, sizeof(position_buffer), 14);
+    check_result(h, st, windroid::kStatusSuccess, 8);
+    WD_CHECK_EQ(u64_at(position_buffer, 0), u64{5});
+
+    // The next read on the reader continues at the untouched position 5.
+    char tail[64] = {};
+    st = h.read(reader, tail, sizeof(tail), nullptr);
+    check_result(h, st, windroid::kStatusSuccess, payload.size() - 5);
+    WD_CHECK_EQ(std::string(tail, payload.size() - 5), payload.substr(5));
+
+    // The writer's position sits at EOF; a snapshot through it still returns
+    // all bytes and leaves the position at EOF (the next read is END_OF_FILE).
+    snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(writer, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of(payload));
+    st = h.query_info(writer, position_buffer, sizeof(position_buffer), 14);
+    check_result(h, st, windroid::kStatusSuccess, 8);
+    WD_CHECK_EQ(u64_at(position_buffer, 0), payload.size());
+    char eof_probe[4] = {};
+    st = h.read(writer, eof_probe, 1, nullptr);
+    check_result(h, st, windroid::kStatusEndOfFile, 0);
+
+    // A file placed on the host directly is visible to the snapshot hook too.
+    host_write_file(temp.path / "direct.bin", direct_payload);
+    GuestPath direct_path(u"\\??\\C:\\direct.bin");
+    st = h.open(direct_path, windroid::kFileGenericRead, share, sync);
+    check_result(h, st, windroid::kStatusSuccess, static_cast<u64>(OpenResult::Opened));
+    const u64 direct = h.handle;
+    snapshot = {0xEE, 0xEE, 0xEE};
+    WD_CHECK_EQ(h.services.read_file_contents(direct, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot == bytes_of(direct_payload));
+    WD_CHECK_EQ(h.close(direct), expected_status(windroid::kStatusSuccess));
+    snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(direct, snapshot), windroid::kStatusInvalidHandle);
+    WD_CHECK(snapshot == (std::vector<std::uint8_t>{0xAA}));
+
+    // OVERWRITE_IF truncates the host file in place; snapshots of the new
+    // handle and of the still-open old handles now return no bytes.
+    st = h.create(payload_path, kRW, share, windroid::kFileOverwriteIf, sync);
+    check_result(h, st, windroid::kStatusSuccess, static_cast<u64>(OpenResult::Overwritten));
+    const u64 truncator = h.handle;
+    snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(truncator, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot.empty());
+    snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(reader, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot.empty());
+    snapshot = {0xAA};
+    WD_CHECK_EQ(h.services.read_file_contents(writer, snapshot), windroid::kStatusSuccess);
+    WD_CHECK(snapshot.empty());
+    WD_CHECK_EQ(h.close(truncator), expected_status(windroid::kStatusSuccess));
+    WD_CHECK_EQ(h.close(reader), expected_status(windroid::kStatusSuccess));
+    WD_CHECK_EQ(h.close(writer), expected_status(windroid::kStatusSuccess));
+    WD_CHECK_EQ(host_read_file(temp.path / "snapshot.bin"), std::string());
+}
+
+// Minimal FileBackend exposing one synthetic file ("probe.bin") whose reported
+// size, readable bytes, chunking and failure point are scripted by the test.
+// It never allocates reported_size bytes, so the snapshot size guard can be
+// exercised without a gigabyte-sized buffer.
+class ScriptedBackend final : public windroid::FileBackend {
+public:
+    struct Spec {
+        std::uint64_t reported_size = 0;
+        std::string available;           // bytes actually readable
+        std::size_t max_chunk = 0;       // 0 = no artificial chunking
+        std::size_t fail_on_read_call = 0;  // 1-based read call that fails; 0 = never
+        std::uint32_t stat_status = 0;   // non-zero: every stat() fails with this status
+    };
+
+    struct Handle final : windroid::BackendFile {
+        explicit Handle(ScriptedBackend& owner) noexcept : owner_(&owner) {}
+
+        bool is_directory() const noexcept override { return false; }
+
+        std::uint32_t stat(FileStat& out) const override {
+            ++owner_->stat_calls;
+            if (owner_->spec.stat_status != 0) {
+                return owner_->spec.stat_status;
+            }
+            out = FileStat{};
+            out.size = owner_->spec.reported_size;
+            return windroid::kStatusSuccess;
+        }
+
+        std::uint32_t read(std::uint64_t offset, std::byte* buffer, std::size_t length,
+                           std::size_t& bytes_read) override {
+            ++owner_->read_calls;
+            bytes_read = 0;
+            const Spec& file_spec = owner_->spec;
+            if (file_spec.fail_on_read_call != 0 &&
+                owner_->read_calls >= file_spec.fail_on_read_call) {
+                return windroid::kStatusIoDeviceError;
+            }
+            if (offset >= file_spec.available.size()) {
+                return windroid::kStatusSuccess;
+            }
+            std::size_t count = std::min(
+                length, file_spec.available.size() - static_cast<std::size_t>(offset));
+            if (file_spec.max_chunk != 0) {
+                count = std::min(count, file_spec.max_chunk);
+            }
+            if (count > 0) {
+                std::memcpy(buffer,
+                            file_spec.available.data() + static_cast<std::size_t>(offset), count);
+            }
+            bytes_read = count;
+            owner_->bytes_read_total += count;
+            return windroid::kStatusSuccess;
+        }
+
+        std::uint32_t write(std::uint64_t, const std::byte*, std::size_t,
+                            std::size_t& bytes_written) override {
+            bytes_written = 0;
+            return windroid::kStatusAccessDenied;
+        }
+
+        std::uint32_t list_directory(std::vector<DirectoryEntry>&) const override {
+            return windroid::kStatusNotADirectory;
+        }
+
+        ScriptedBackend* owner_;
+    };
+
+    explicit ScriptedBackend(Spec spec) : spec(std::move(spec)) {}
+
+    char drive_letter() const noexcept override { return 'C'; }
+
+    std::uint32_t resolve(const FilePath& path, windroid::ResolvedPath& out) const override {
+        const bool is_root = path.components.empty();
+        const bool is_probe = path.components.size() == 1 && path.components[0] == "probe.bin";
+        out.exists = is_root || is_probe;
+        out.is_directory = is_root;
+        out.canonical = is_root ? std::string() : std::string("probe.bin");
+        out.stat = FileStat{};
+        out.stat.is_directory = is_root;
+        out.stat.size = is_root ? 0 : spec.reported_size;
+        return windroid::kStatusSuccess;
+    }
+
+    std::uint32_t open(const FilePath& path, const windroid::OpenFileRequest&,
+                       std::unique_ptr<windroid::BackendFile>& file,
+                       windroid::OpenOutcome& outcome) override {
+        if (path.components.size() != 1 || path.components[0] != "probe.bin") {
+            return windroid::kStatusObjectNameNotFound;
+        }
+        outcome.result = windroid::OpenResult::Opened;
+        outcome.is_directory = false;
+        outcome.canonical = "probe.bin";
+        outcome.stat = FileStat{};
+        outcome.stat.size = spec.reported_size;
+        file = std::make_unique<Handle>(*this);
+        return windroid::kStatusSuccess;
+    }
+
+    Spec spec;
+    mutable std::size_t stat_calls = 0;
+    mutable std::size_t read_calls = 0;
+    mutable std::size_t bytes_read_total = 0;
+};
+
+WD_TEST(files_read_file_contents_errors_and_limits) {
+    const u32 share = windroid::kFileShareAll;
+    const u32 sync = windroid::kFileSynchronousIoNonAlert;
+    GuestPath probe(u"\\??\\C:\\probe.bin");
+    const std::vector<std::uint8_t> sentinel = {0xAA, 0xBB};
+
+    // Reads are looped in chunks until the reported size is reached.
+    {
+        ScriptedBackend::Spec spec;
+        spec.reported_size = 5;
+        spec.available = "abcde";
+        spec.max_chunk = 2;
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot), windroid::kStatusSuccess);
+        WD_CHECK(snapshot == bytes_of("abcde"));
+        WD_CHECK_EQ(raw->read_calls, std::size_t{3});  // 2 + 2 + 1 bytes
+        WD_CHECK_EQ(raw->bytes_read_total, std::size_t{5});
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
+    }
+
+    // A file larger than the 1 GiB snapshot guard is rejected before any
+    // allocation or backend read (the fake backend never allocates the size).
+    {
+        ScriptedBackend::Spec spec;
+        spec.reported_size = (std::uint64_t{1} << 30) + 1;
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot),
+                    windroid::kStatusInvalidParameter);
+        WD_CHECK(snapshot == sentinel);
+        WD_CHECK_EQ(raw->read_calls, std::size_t{0});
+        WD_CHECK_EQ(raw->bytes_read_total, std::size_t{0});
+        WD_CHECK_EQ(raw->stat_calls, std::size_t{1});
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
+    }
+
+    // A stat failure is propagated and leaves the caller's vector untouched.
+    {
+        ScriptedBackend::Spec spec;
+        spec.reported_size = 4;
+        spec.available = "abcd";
+        spec.stat_status = windroid::kStatusAccessDenied;
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot),
+                    windroid::kStatusAccessDenied);
+        WD_CHECK(snapshot == sentinel);
+        WD_CHECK_EQ(raw->read_calls, std::size_t{0});
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
+    }
+
+    // A read failure mid-way clears the partially filled vector and returns
+    // the backend's error instead of a truncated file.
+    {
+        ScriptedBackend::Spec spec;
+        spec.reported_size = 8;
+        spec.available = "abcdefgh";
+        spec.max_chunk = 3;
+        spec.fail_on_read_call = 2;
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot),
+                    windroid::kStatusIoDeviceError);
+        WD_CHECK(snapshot.empty());
+        WD_CHECK_EQ(raw->read_calls, std::size_t{2});
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
+    }
+
+    // The file shrank between stat and read: the snapshot is the readable
+    // prefix and still reports success (a concurrent truncation is not an error).
+    {
+        ScriptedBackend::Spec spec;
+        spec.reported_size = 8;
+        spec.available = "abc";
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot), windroid::kStatusSuccess);
+        WD_CHECK(snapshot == bytes_of("abc"));
+        WD_CHECK_EQ(raw->read_calls, std::size_t{2});  // 3 bytes, then a zero-byte EOF read
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
+    }
+
+    // A zero-size file needs no backend read at all.
+    {
+        ScriptedBackend::Spec spec;
+        auto backend = std::make_unique<ScriptedBackend>(std::move(spec));
+        ScriptedBackend* raw = backend.get();
+        FileHarness h(std::move(backend));
+        WD_CHECK_EQ(h.open(probe, windroid::kFileGenericRead, share, sync),
+                    expected_status(windroid::kStatusSuccess));
+        std::vector<std::uint8_t> snapshot = sentinel;
+        WD_CHECK_EQ(h.services.read_file_contents(h.handle, snapshot), windroid::kStatusSuccess);
+        WD_CHECK(snapshot.empty());
+        WD_CHECK_EQ(raw->read_calls, std::size_t{0});
+        WD_CHECK_EQ(h.close(h.handle), expected_status(windroid::kStatusSuccess));
     }
 }
 

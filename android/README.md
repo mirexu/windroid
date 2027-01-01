@@ -1,58 +1,62 @@
-# WinDroid Android 探针 APK（`dev.windroid.app`）
+# WinDroid Android 探针 APK（`dev.windroid.app` v0.6.0）
 
-这是一个**用于验证运行时链路、用户态 NT 内核核心与 PE 加载执行路径**的可安装 Android 应用：它在普通 App 进程（应用 UID，无 root）里依次启动内置原生探针——`wnprobe` 验证「guest `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `SvcTrap` → 用户态处理器 → 寄存器写回并前进 PC」；`wnkernel` 通过同一条 SIGSYS 链路驱动真实的 `NtKernel`，验证 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose` 统一关闭；`wnpe` 加载并进入项目自制的 ARM64 PE32+ 可执行文件 `hello.exe`，修复 IAT、映射 RX 内存，由 PE 内的导入调用经同一条链路驱动 `NtKernel` 完成文件写入与进程终止；可选的第四阶段 `wnrealntdll` 加载**用户自行提供的真实 Windows 11 ARM64 `ntdll.dll`**，在内存中把 979 个服务槽改写为 `movz x8,#18; svc #ssn; ret` 门控桩后，执行自制 `hello_real.exe` 经真实 `ntdll` 门控桩驱动 `NtKernel`；可选的第五阶段 `wrealimage` 对**用户自行提供的真实 Windows 11 ARM64 `cmd.exe` 及其导入闭包**做静态加载验证（API Set、转发导出、基址重定位、IAT 修复与校验），不执行微软代码。
+这是一个**用于验证用户态 NT 内核与真实 Windows 用户态二进制执行路径**的可安装 Android 应用：它在普通 App 进程（应用 UID，无 root）里依次启动内置原生阶段，并在合并结果与界面显示每条断言：
 
-> 它**不是 Windows 兼容层本体**，不会运行真实 Windows 程序：`wnkernel` 的服务绑定使用 `tests/pe_fixture.hpp` 生成的合成 PE 镜像，`wnpe` 执行的是项目自制的最小 `hello.exe`（`tools/guest-hello/`），其导入的 `ntdll.dll` 是合成导出桩；`wnrealntdll` 只验证受控 `hello_real.exe` 经内存门控改写后的真实 `ntdll` 服务槽执行 4 次导入调用。`wrealimage` 只做静态加载/重定位/IAT 修复与校验，**不执行任何真实微软镜像代码**。真实 `cmd.exe` 入口执行、`win32u.dll` 运行时、PEB-TEB、完整 Windows 加载器初始化与 Win32 子系统仍是后续工作。**仓库、APK 与 CI 均不包含微软二进制**；第四/第五阶段文件由用户本机提供，缺失时干净 `SKIP` 并以 0 退出。当前 APK 为 **debug 签名**，只适合开发/测试设备，不是正式发布包。
+1. `wnprobe`：guest `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `SvcTrap` → 用户态处理器 → 寄存器/PC 写回（14 项）。
+2. `wnkernel`：经同一条链路驱动真实 `NtKernel`，验证 PE 导出服务绑定、虚拟内存、事件、区段、文件与 `NtClose` 统一关闭（20 项）。
+3. `wnpe`：项目自制 ARM64 PE32+ `hello.exe` 加载、映射、IAT 修复并经内核写文件后退出（13 项）。
+4. `wnrealntdll`（可选）：加载用户自备真实 Windows 11 ARM64 `ntdll.dll`，在内存把 979 个服务槽改写为 `movz x8,#18; svc #ssn; ret` 门控桩，再让自制 `hello_real.exe` 经真实门控桩驱动 `NtKernel`（18 项）。
+5. `wrealimage`（可选）：对用户自备真实 `cmd.exe` 导入闭包做 API Set、转发导出、基址重定位、IAT 静态加载校验，不执行微软代码（1 项）。
+6. `wnrealinit`（可选，v0.6.0 新增）：在**本 App 进程内**加载并执行用户自备真实 Windows 11 ARM64 `cmd.exe`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`、`ucrtbase.dll` 与 NLS/MUI 资源，经真实用户态加载器初始化后运行 `cmd.exe /c ver` 与 `cmd.exe /c dir C:\`，由 `NtKernel` 终止进程并校验真实输出（4 项）。
+
+**v0.6.0 真机结果（2027-01-01，HONOR BKQ-AN00 / Android 17 API 37 / arm64-v8a）**：六阶段 **70/70 PASS**（14+20+13+18+1+4，`exit=0`，`elapsedMs=1725`）。第六阶段真实 `cmd.exe` 输出 `Microsoft Windows [Version 10.0.26300.0]` 与 437 字节 `C:\` 目录列表（卷标 `WinDroid`）。报告见 [`docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。
+
+> **边界**：它仍是研究原型，不是通用 Windows 运行器。真实执行仅覆盖当前受控 `wnrealinit` 路径中的 `cmd.exe` 内置命令；没有交互式控制台、完整 Win32k/GUI、网络、音频、多进程会话与通用兼容层。**仓库、APK 与 CI 均不包含微软二进制**；可选阶段所需文件由用户自备、仅放在设备 App 私有目录，缺失时该阶段干净 `SKIP` 并以 0 退出。App 是 **debug 签名**，只适合开发/测试设备，不是正式发布包。设计与限制见 [ADR-0008](../docs/adr/0008-real-cmd-execution.md)。
 
 ## 规格
 
 | 项目 | 值 |
 | --- | --- |
 | 包名 | `dev.windroid.app` |
-| 版本 | `versionCode 5` / `versionName 0.5.0`（界面显示） |
+| 版本 | `versionCode 6` / `versionName 0.6.0` |
 | minSdk / targetSdk | 29 / 34 |
 | ABI | `arm64-v8a` |
-| 原生探针 | `lib/arm64-v8a/libwnprobe_exec.so`、`libwnkernel_exec.so`、`libwnpe_exec.so`、`libwnrealntdll_exec.so`、`libwrealimage_exec.so`（`host/CMakeLists.txt` 的五个 arm64 目标），均为 PIE、16 KiB PT_LOAD 对齐 |
+| 原生探针 | `lib/arm64-v8a/libwnprobe_exec.so`、`libwnkernel_exec.so`、`libwnpe_exec.so`、`libwnrealntdll_exec.so`、`libwrealimage_exec.so`、`libwnrealinit_exec.so`；均 PIE、16 KiB PT_LOAD 对齐 |
 | 构建方式 | **免 Gradle**：`android/build_apk.sh` + Android SDK（NDK/CMake、`javac`、`d8`、`aapt2`、`zipalign`、`apksigner`） |
-| CI 产物 | GitHub Actions 工作流 **Android APK**，artifact 名 `windroid-probe-apk` |
+| CI 产物 | GitHub Actions **Android APK**，artifact `windroid-probe-apk`（内容随源码提交更新，需下载该次提交的构建） |
 
-## 目录结构
+## 目录结构与源码
 
 | 路径 | 作用 |
 | --- | --- |
-| `android/AndroidManifest.xml` | 单 Activity 应用；`debuggable="true"`、`extractNativeLibs="true"`（需要把原生探针释放为可执行文件并从 `nativeLibraryDir` 运行） |
-| `android/res/values/strings.xml` | 应用名 `WinDroid` |
-| `android/res/drawable/ic_launcher.xml` | 矢量图标 |
-| `android/src/dev/windroid/app/MainActivity.java` | 无依赖的纯 Java UI：设备/系统信息卡、状态卡（ALL PASS / FAILED）、「重新运行探针」按钮、终端式日志区 |
-| `android/src/dev/windroid/app/ProbeRunner.java` | 依次定位 `nativeLibraryDir` 下的 `libwnprobe_exec.so`、`libwnkernel_exec.so`、`libwnpe_exec.so`、可选的 `libwnrealntdll_exec.so` 与可选的 `libwrealimage_exec.so`，各以 `--app-domain` 启动子进程并捕获 stdout，按阶段统计 `[PASS]/[FAIL]`，合并完整报告写入 `files/probe-report.txt`；第四阶段所需的真实 `ntdll.dll` 从 `files/ntdll.dll` 读取，第五阶段从 App 私有目录 `files/system32/` 读取 `cmd.exe` 及其导入闭包（`apisetschema.dll`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`），缺失时该阶段打印 `SKIP` |
-| `android/build_apk.sh` | 一键构建脚本（见下） |
-| `docs/evidence/` | 真机验证报告与截图（仓库根下） |
-| `.github/workflows/android-apk.yml` | 在 `ubuntu-latest` 上构建 APK 并上传 artifact |
+| `android/AndroidManifest.xml` | 单 Activity；`debuggable="true"`、`extractNativeLibs="true"`（释放原生探针并从 `nativeLibraryDir` 启动） |
+| `android/src/dev/windroid/app/MainActivity.java` | 纯 Java 界面：设备/系统信息卡、六阶段介绍、状态卡（`ALL PASS` / FAILED）、「重新运行探针」、终端日志区 |
+| `android/src/dev/windroid/app/ProbeRunner.java` | 在独立子进程以 `--app-domain` 依次运行六个原生探针，捕获输出并按 `[PASS]/[FAIL]/result:` 统计，合并报告写入 `files/probe-report.txt` |
+| `android/build_apk.sh` | 一键 NDK 构建六原生库、编译 dex、打包、16 KiB 对齐、debug 签名 |
+| `host/src/wnrealinit.cpp` | v0.6.0 真机执行研究运行时：PEB/TEB/LDR、KnownDlls、页后备、NLS/MUI、真实加载器初始化、受控 `cmd.exe` 运行与验收 |
+| `.github/workflows/android-apk.yml` | 在 `ubuntu-latest` 构建 APK 并上传 artifact |
 
 ## 构建
 
 需要（本地 Git Bash / Linux / macOS）：
 
-- Android SDK：`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.2.12479018`、`cmake;3.22.1`（脚本在 `$ANDROID_HOME/cmake/3.22.1/bin` 或 `$ANDROID_HOME/cmake/<ver>/bin` 中查找 `cmake`/`ninja`）；
-- JDK 17（`java`、`javac`、`keytool` 在 PATH）；Python 3（用于打包 zip；可用 `PYTHON_BIN` 指定解释器；生成 `hello.exe`/`hello_real.exe` 内嵌数组需要 `llvm-readobj`/`llvm-objcopy` 或设置 `LLVM_BIN`）；
-- 可用的 debug keystore：默认 `~/.android/debug.keystore`（不存在时脚本会用 `keytool` 生成，store/key 密码 `android`，alias `androiddebugkey`）。
+- Android SDK：`platforms;android-35`、`build-tools;35.0.0`、`ndk;27.2.12479018`、`cmake;3.22.1`；
+- JDK 17（`java`、`javac`、`keytool` 在 PATH）；Python 3（用于打包 zip，可用 `PYTHON_BIN` 指定）；生成 `hello.exe`/`hello_real.exe` 内嵌数组需要 NDK 的 `llvm-readobj`/`llvm-objcopy` 或 `LLVM_BIN`；
+- 可用的 debug keystore：默认 `~/.android/debug.keystore`（不存在时脚本用 `keytool` 生成）。
 
 ```sh
-export ANDROID_HOME="$HOME/Android/Sdk"     # 或你的 SDK 路径
-bash android/build_apk.sh
+export ANDROID_HOME="$HOME/Android/Sdk"   # 或你的 SDK 路径
+bash android/build_apk.sh                 # 产物：android/build/WinDroid-probe-debug.apk
 ```
 
 脚本流程：
 
-1. 用 Android NDK 工具链 CMake + Ninja 配置并构建 root 工程的 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll` 与 `wrealimage` 目标（`-DWINDROID_BUILD_TESTS=OFF`，输出到 `android/build/native`），并把五个 `lib*_exec.so` 复制到打包目录 `android/build/package/lib/arm64-v8a/`；
-2. `javac` 编译 Java 源码（`-source 11 -target 11`，只依赖 `android.jar`）；
-3. `d8` 生成 `classes.dex`；
-4. `aapt2` 编译/链接资源与 manifest，生成基础 APK；
-5. Python `zipfile` 把 `classes.dex` 和五个原生探针合并进 APK：`classes.dex` 压缩，原生库以 **`ZIP_STORED`**（不压缩）加入，便于按页对齐（脚本优先使用 `python`，找不到时再用 `python3`）；
-6. `zipalign -f -P 16 4` 对齐（未压缩 `.so` 按 16 KiB），再 `zipalign -c -P 16 4` 自检；
-7. `apksigner` 用 debug key 签名（v2/v3）。
-
-产物：`android/build/WinDroid-probe-debug.apk`（构建目录被 `.gitignore` 忽略）。脚本末尾会打印 APK 的字节数与 SHA-256。
+1. 用 NDK 工具链 CMake + Ninja 配置并构建 root 工程的 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll`、`wrealimage`、`wnrealinit`（`-DWINDROID_BUILD_TESTS=OFF`，输出 `android/build/native`），把六个 `lib*_exec.so` 复制到 `android/build/package/lib/arm64-v8a/`；
+2. `javac`（`-source 11 -target 11`，只依赖 `android.jar`）→ `d8` 生成 `classes.dex`；
+3. `aapt2` 编译链接资源与 manifest；
+4. Python `zipfile` 把 `classes.dex` 与六个原生库合并进 APK：dex 压缩，原生库为 **`ZIP_STORED`**；
+5. `zipalign -f -P 16 4` 对齐并 `zipalign -c -P 16 4` 自检；
+6. `apksigner` 用 debug key 签名（v2/v3），打印 APK 字节数与 SHA-256。
 
 ## 安装与运行
 
@@ -61,63 +65,62 @@ adb install -r android/build/WinDroid-probe-debug.apk
 adb shell am start -n dev.windroid.app/.MainActivity
 
 # 查看 App 私有目录中的原始报告（debuggable 应用可用 run-as）
-adb shell run-as dev.windroid.app cat files/probe-report.txt
+adb exec-out run-as dev.windroid.app cat files/probe-report.txt > probe-report.txt
 adb logcat -s WinDroidProbe:I
 ```
 
-- 启动后自动依次运行五个阶段各一次；界面绿色 **ALL PASS** 表示全部检查通过（`wnprobe` 14 项 + `wnkernel` 20 项 + `wnpe` 13 项 = 47 项，`exit=0`）。若 App 私有目录中存在 `files/ntdll.dll`，会自动追加第四阶段 `wnrealntdll`（18 项），合计 **65 项**；若同时存在 `files/system32/cmd.exe`，还会追加第五阶段 `wrealimage`（1 项静态加载结果），合计 **66 项**（v0.5.0 真机实测 `result=PASS checks=66 failures=0 exit=0 elapsedMs=512`）。缺失 `files/ntdll.dll` 时第四阶段打印 `SKIP (real ntdll.dll not supplied)` 并退出 0（总计 47 项）；缺失 `files/system32/cmd.exe` 时第五阶段打印 `SKIP` 并退出 0（有 `ntdll.dll` 时为 65 项）。
-- **可选：启用真实 `ntdll.dll` 第四阶段**（仅使用你本机合法持有的微软二进制，不要把它提交到仓库或随 APK 分发）：
+- 启动后自动依次运行六个阶段。没有微软样本时前三阶段 **47 项 PASS**；可选阶段缺失分别 SKIP。v0.6.0 配备完整用户样本时 **70 项 PASS**。界面显示 `App 版本 v0.6.0`、`ALL PASS`、检查数、退出码与耗时。
+- 状态判定要求每个已运行阶段 exit=0、至少一条检查、无 FAIL 且包含 `ALL PASS` 或 `result: PASS`；跳过阶段退出 0 且不计数。任一已运行阶段失败，合并 `result=FAIL`。第六阶段由 `NtKernel` 终止报告退出状态，单阶段超时 90 秒。
+- 若设备前次已装旧版，建议 `adb uninstall dev.windroid.app` 后重装，避免旧版本或旧原生库缓存。
 
-  ```sh
-  adb push /path/to/user-owned/ntdll.dll /data/local/tmp/ntdll.dll
-  adb shell run-as dev.windroid.app mkdir -p files
-  adb shell run-as dev.windroid.app cp /data/local/tmp/ntdll.dll files/ntdll.dll
-  adb shell rm /data/local/tmp/ntdll.dll
-  ```
+### 可选输入文件（用户自备，不入库）
 
-  已验证样本：Windows 11 ARM64 build 26300.9457 的 `ntdll.dll`（4,359,168 字节，SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`）。不匹配/不可解析的 `ntdll.dll` 会使第四阶段 `FAIL`（不影响前三阶段结果）。
-- **可选：启用真实 `cmd.exe` 静态加载第五阶段**（同样只使用你本机合法持有的微软二进制，不要提交到仓库或随 APK 分发）：把下列 6 个文件放入 App 私有目录 `files/system32/`——`cmd.exe`、`apisetschema.dll`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`（Windows 11 ARM64 build 26300.9457 实测）。例如先 `adb push /path/to/System32-subset /data/local/tmp/windroid-sys32`，再在设备上 `adb shell run-as dev.windroid.app mkdir -p files/system32` 并把这 6 个文件从 `/data/local/tmp/windroid-sys32/` 复制到 `files/system32/`，最后删除 `/data/local/tmp/windroid-sys32`（`run-as` 无权直接读取 `/data/local/tmp` 下的文件，需要先 `cp` 到应用自己的目录再处理）。第五阶段只做静态加载并输出 `root: cmd.exe status: LOADED`、模块数、导入数、转发数、IAT 校验与 `result: PASS`；不执行任何微软代码。真实样本验证后请从设备删除。
-- 在真机首次安装若系统已有旧版本，建议先 `adb uninstall dev.windroid.app` 再安装新包，避免旧的兼容性警告/旧原生库缓存。
+`run-as` 无权直接读取 `/data/local/tmp` 下其他所有者的文件，需先 `adb push` 到 `/data/local/tmp/…` 再由 App 自己复制进私有目录；以下步骤在设备上执行，完成或测试后删除样本/临时副本。
+
+1. **第四阶段 `ntdll.dll`**：优先使用 `files/root/Windows/System32/ntdll.dll`，否则使用 `files/ntdll.dll`。最简单是先按第 3 步准备完整树；只测第四阶段也可这样放入旧路径：
+
+   ```sh
+   adb push /path/to/user-owned/ntdll.dll /data/local/tmp/ntdll.dll
+   adb shell run-as dev.windroid.app mkdir -p files
+   adb shell run-as dev.windroid.app cp /data/local/tmp/ntdll.dll files/ntdll.dll
+   adb shell rm /data/local/tmp/ntdll.dll
+   ```
+
+   已测样本 Windows 11 ARM64 build 26300.9457 `ntdll.dll`（4,359,168 字节，SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`）。独立验证阶段时不存在真实样本会 SKIP；不匹配/不可解析的文件会让第四阶段 FAIL。
+
+2. **第五阶段静态加载**：若存在旧的 `files/system32/cmd.exe`，`wrealimage` 读取该目录；否则读取 `files/root/Windows/System32/`。最少需要 `cmd.exe`、`apisetschema.dll`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`。只做静态校验，输出 `root: cmd.exe status: LOADED`、模块/导入/转发数、IAT 校验与 `result: PASS`。
+
+3. **第六阶段真实执行**：必须存在 `files/root/Windows/System32/cmd.exe`。把用户自备的 ARM64 Windows 系统目录放到 App 私有 `files/root/Windows/System32/`，保持相对结构（`en-US/` MUI 子目录与 `locale.nls` 均位于 System32 内；建议保留完整原树的相对结构）。真机 `find` 实测该目录共 27 个文件，除五个核心模块外还含 `apisetschema.dll`、`kernel.appcore.dll`、`msvcrt.dll`、`locale.nls`、`en-US/cmd.exe.mui`、`en-US/kernelbase.dll.mui` 以及 `advapi32/bcrypt/bcryptprimitives/combase/gdi32/gdi32full/imm32/msvcp_win/ole32/oleaut32/powrprof/rpcrt4/sechost/user32/win32u/wintrust` 等相邻 DLL，清单见 [`docs/evidence/README.md`](../docs/evidence/README.md)。脚本无需修改：App 检测到 `cmd.exe` 就自动执行第六阶段，输出写入 `C:\windroid-ver.txt` 与 `C:\windroid-dir.txt`，报告在 `files/probe-report.txt`。
 
 ## 16 KiB 页对齐（Android 15+ 要求）
 
-HONOR Android 17 实测：原生库未按 16 KiB 对齐时，系统会弹出「此应用不符合 16 KB 对齐要求。ELF 文件对齐检查失败：`lib/arm64-v8a/libwnprobe_exec.so` LOAD 区段未对齐」。修复分两层（`wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll` 与 `wrealimage` 五个目标都适用）：
+HONOR Android 17 实测：`lib/arm64-v8a/libwnprobe_exec.so` LOAD 未 16 KiB 对齐时系统弹出「此应用不符合 16 KB 对齐要求」。修复分两层，六个原生目标都适用：
 
-1. `host/CMakeLists.txt`：四个目标都链接 `-pie "-Wl,-z,max-page-size=16384"`，使 ELF 的 PT_LOAD `Align` 为 `0x4000`；
-2. `android/build_apk.sh`：原生库以 `ZIP_STORED` 打包，并用 `zipalign -P 16` 做 16 KiB 页对齐（APK 内 `.so` 的偏移对齐）。
+1. `host/CMakeLists.txt`：原生探针以 PIE 链接并加 `-Wl,-z,max-page-size=16384`，使 ELF PT_LOAD `Align=0x4000`；`wnrealinit` 含 AArch64 汇编桥，同时满足对齐。
+2. `android/build_apk.sh`：`.so` 以 `ZIP_STORED` 打包并用 `zipalign -P 16` 按 16 KiB 对齐偏移。
 
-核对方法：
+核对（NDK llvm-readelf 或对应 llvm-readelf 均可）：
 
 ```sh
-llvm-readelf -l android/build/package/lib/arm64-v8a/libwnprobe_exec.so | grep LOAD      # 期望 Align 0x4000
-llvm-readelf -l android/build/package/lib/arm64-v8a/libwnkernel_exec.so | grep LOAD     # 期望 Align 0x4000
-llvm-readelf -l android/build/package/lib/arm64-v8a/libwnpe_exec.so | grep LOAD         # 期望 Align 0x4000
-llvm-readelf -l android/build/package/lib/arm64-v8a/libwnrealntdll_exec.so | grep LOAD  # 期望 Align 0x4000
-llvm-readelf -l android/build/package/lib/arm64-v8a/libwrealimage_exec.so | grep LOAD   # 期望 Align 0x4000
-zipalign -c -P 16 4 android/build/WinDroid-probe-debug.apk                                # 期望无输出、退出码 0
+for f in wnprobe wnkernel wnpe wnrealntdll wrealimage wnrealinit; do
+  llvm-readelf -l android/build/package/lib/arm64-v8a/lib${f}_exec.so | grep LOAD   # 期望 Align 0x4000
+done
+zipalign -c -P 16 4 android/build/WinDroid-probe-debug.apk                            # 期望退出 0、无输出
 ```
 
 ## 为什么使用 `--app-domain`
 
-App 进程由 zygote fork，会继承系统已安装的 seccomp 过滤器。在 HONOR Android 17 上实测：没有自行安装 SIGSYS 处理器的 App 父进程执行 raw `svc` + x8=18（`__NR_lookup_dcookie`）时，会被继承策略 `SECCOMP_RET_TRAP` 终止（Java `Process.waitFor` 得到退出值 `159`，即 SIGSYS 31），导致首次未加参数的真机运行 `result=FAIL checks=0 ... exit=159`。
-
-因此 `ProbeRunner` 对五个阶段都固定传入 `--app-domain`：子进程仍完整执行自己的过滤器与 guest `svc` 陷阱；`wnprobe` 父进程跳过它自己的 x8=18 隔离探测（其第 14 项改为确认父进程 raw `svc #0` `getpid()` 正常且 pid 不变）；`wnkernel` 自行安装只 TRAP Linux syscall 18 的过滤器后在当前进程内运行 21 次 guest `svc`，覆盖 13 个 NT 服务；`wnpe` 同样安装 SIGSYS 处理器与过滤器后加载并进入 `hello.exe`，4 次 guest `svc` 全部经陷阱由 `NtKernel` 应答；`wnrealntdll` 安装同样的处理器/过滤器后把真实 `ntdll.dll` 内存副本的 979 个服务槽改写为 `movz x8,#18; svc #ssn; ret` 门控桩，进入 `hello_real.exe`（guest 在调用导入前故意设置 `x8=0xffff`），4 次经真实门控桩的 `svc`（SSN `0x55/0x8/0xf/0x2c`）由 `NtKernel` 应答并写出并读回 `C:\windroid-hello.txt`；`wrealimage` 接收并忽略 `--app-domain`，对 `files/system32/cmd.exe` 做纯静态加载（不出进程、不执行 guest 代码）。HONOR 真机实测五阶段均 `ALL PASS`，v0.5.0 合计 **66 项检查全部通过**（14 + 20 + 13 + 18 + 1，`result=PASS checks=66 failures=0 exit=0 elapsedMs=512`，设备端 `ntdll.dll` SHA-256 与镜像一致；静态加载 5 模块、2439 导入、IAT 0 不匹配）。
+App 进程继承 zygote 的 seccomp 过滤器：在 HONOR Android 17 上，未安装 SIGSYS 处理器的 App 父进程执行 raw `svc` + `x8=18`（Linux `__NR_lookup_dcookie`，也是 WinDroid 的门控号）会被继承策略 `SECCOMP_RET_TRAP` 以 SIGSYS（状态 159）终止。因此 `ProbeRunner` 给全部六个阶段传 `--app-domain`：前三阶段跳过父进程不安全的原始探测，各 guest 在执行前自行安装备用信号栈、SIGSYS 处理器与只 TRAP syscall 18 的过滤器；`wnrealntdll/wrealimage` 接收 `--app-domain` 走受控路径；`wnrealinit` 在该模式下安装门控、加载真实 `cmd.exe` 并完成真实调用。真机 v0.6.0 六阶段完整通过，报告见上。
 
 ## CI 产物
 
-`.github/workflows/android-apk.yml` 在 push/PR（涉及 `android/**`、`host/**`、`src/**`、`include/**`、`tests/**`、`tools/guest-hello/**`、`CMakeLists.txt` 或工作流自身）以及手动 `workflow_dispatch` 时触发：
-
-- 安装 `platforms;android-35`、`build-tools;35.0.0`、`ndk;27.2.12479018`、`cmake;3.22.1`；
-- 执行 `bash android/build_apk.sh`；
-- 输出 APK 大小与 SHA-256，并通过 `actions/upload-artifact@v4` 上传 `windroid-probe-apk`（保留 30 天）。
-
-下载方式：进入仓库 **Actions → Android APK → 对应运行记录 → Artifacts → windroid-probe-apk**。
+`.github/workflows/android-apk.yml` 在相关 push/PR 与手动 `workflow_dispatch` 时运行：安装 Android SDK 组件 → `bash android/build_apk.sh` → 输出 APK 大小/SHA-256 → `actions/upload-artifact@v4` 上传 `windroid-probe-apk`（保留 30 天）。下载：**Actions → Android APK → 对应运行记录 → Artifacts → windroid-probe-apk**。
 
 ## 已验证证据
 
-见 [`docs/evidence/README.md`](../docs/evidence/README.md)：HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）App 域的证据——
+索引见 [`docs/evidence/README.md`](../docs/evidence/README.md)。HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）App 域：
 
-- **v0.5.0**：66/66 通过（`wnprobe` 14 + `wnkernel` 20 + `wnpe` 13 + `wnrealntdll` 18 + `wrealimage` 静态加载校验 1），原始合并报告 [`app-domain-real-image-loader-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt)；真实 `ntdll.dll` 与 `system32/` 由用户本机提供，未入库，测试后已从设备移除样本，未保存界面截图（设备处于锁屏，以文本报告为准）。
-- **v0.4.0**：65/65 通过（`wnprobe` 14 + `wnkernel` 20 + `wnpe` 13 + `wnrealntdll` 18），原始合并报告 [`app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)；真实 `ntdll.dll` 由用户本机提供，未入库，未保存界面截图（设备处于锁屏，以文本报告为准）。
-- **v0.3.0**：47/47 通过（`wnprobe` 14 + `wnkernel` 20 + `wnpe` 13，含自制 `hello.exe` 执行），原始合并报告与界面截图 [`app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt)、[`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。
-- 历史 v0.2.0（34/34）与 v0.1.0（14/14）保留在 `docs/evidence/`。
+- **v0.6.0**：**70/70**（14+20+13+18+1+4，exit=0，elapsedMs=1725）。第六阶段真实执行 `cmd.exe /c ver` 与 `/c dir C:\`，真实输出见[报告](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)、[结果截图](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.png)、[第六阶段终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。样本由用户自备，不入库。
+- **v0.5.0**：66/66，报告 [`app-domain-real-image-loader-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt)。
+- **v0.4.0**：65/65，报告 [`app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)。
+- **v0.3.0**：47/47，[报告](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt)、[截图](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。历史 v0.2.0（34/34）与 v0.1.x（14/14）也在 `docs/evidence/`。

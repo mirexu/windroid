@@ -16,7 +16,7 @@ import android.widget.TextView;
 
 /**
  * WinDroid runtime probe: a minimal, dependency-free Android activity that
- * runs the packaged wnprobe, wnkernel, wnpe and optional wnrealntdll / wrealimage executables inside the app and shows
+ * runs the packaged wnprobe, wnkernel, wnpe and optional wnrealntdll / wrealimage / wnrealinit executables inside the app and shows
  * the merged result. All use the exact same user-mode path the loader
  * will use: raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS -> ucontext ->
  * SvcTrap; wnkernel serves the real in-process NtKernel through it.
@@ -47,7 +47,11 @@ public final class MainActivity extends Activity {
             getWindow().setStatusBarColor(COLOR_BG);
             getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         }
-        setContentView(buildContent());
+        ScrollView page = new ScrollView(this);
+        page.setFillViewport(true);
+        page.setBackgroundColor(COLOR_BG);
+        page.addView(buildContent());
+        setContentView(page);
         runProbe();
     }
 
@@ -91,11 +95,12 @@ public final class MainActivity extends Activity {
         root.addView(tagline, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 2));
 
         TextView intro = new TextView(this);
-        intro.setText("应用内依次运行五个原生阶段：wnprobe 验证 ARM64 svc → seccomp → SIGSYS → 用户态处理器的完整链路；"
+        intro.setText("应用内依次运行六个原生阶段：wnprobe 验证 ARM64 svc → seccomp → SIGSYS → 用户态处理器的完整链路；"
                 + "wnkernel 再通过同一条链路运行 WinDroid 的用户态 NT 内核 NtKernel，覆盖 PE 导出服务绑定、虚拟内存、事件、节、文件与 NtClose 的统一关闭；"
                 + "wnpe 最后加载并进入一个自制的 ARM64 PE32+ 可执行文件，修复 IAT、映射可执行内存，由 PE 内部的导入调用驱动同一套 NtKernel 服务并写入文件。"
                 + "若用户在应用私有目录放入自备的 ARM64 ntdll.dll，第四阶段 wnrealntdll 会在内存中改写其系统调用存根、按导出名绑定服务，并用真实 SSN 运行同一组调用；应用本身不分发任何微软二进制。"
                 + "若用户把自备的 Windows System32 目录（至少含 cmd.exe、apisetschema.dll 及其导入闭包依赖）放到应用私有目录 system32/，第五阶段 wrealimage 会静态加载真实 cmd.exe 的 API Set、转发导出、基址重定位与 IAT 修复并校验，不执行任何微软代码。"
+                + "若用户把自备的 ARM64 Windows 系统目录放到应用私有目录 files/root/（即 Windows/System32 所在目录，需含 ntdll、kernelbase、kernel32、ucrtbase、apisetschema、locale.nls、cmd.exe 及 en-US 资源），第六阶段 wnrealinit 会在应用进程内初始化真实 Windows 加载器路径并运行 cmd.exe，执行 ver 与 dir C:\\ 后干净退出；应用本身不分发任何微软二进制。"
                 + "整个过程不需要 root。");
         intro.setTextColor(COLOR_INK);
         intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -107,7 +112,7 @@ public final class MainActivity extends Activity {
         device.setText("设备  " + Build.MANUFACTURER + " " + Build.MODEL + "\n"
                 + "系统  Android " + Build.VERSION.RELEASE + " · API " + Build.VERSION.SDK_INT + " · " + abi + "\n"
                 + "内核  " + System.getProperty("os.version", "unknown") + "\n"
-                + "应用  " + getPackageName() + " v0.5.0");
+                + "应用  " + getPackageName() + " v0.6.0");
         device.setTextColor(COLOR_MUTED);
         device.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         device.setLineSpacing(dp(3), 1f);
@@ -148,22 +153,16 @@ public final class MainActivity extends Activity {
         logLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         root.addView(logLabel, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 16));
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackground(rounded(COLOR_TERMINAL, 16));
-        scroll.setPadding(dp(14), dp(12), dp(14), dp(12));
         logView = new TextView(this);
+        logView.setBackground(rounded(COLOR_TERMINAL, 16));
+        logView.setPadding(dp(14), dp(12), dp(14), dp(12));
         logView.setTypeface(Typeface.MONOSPACE);
         logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         logView.setTextColor(COLOR_TERMINAL_TEXT);
         logView.setLineSpacing(dp(2), 1f);
         logView.setTextIsSelectable(true);
-        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n$ libwnrealntdll_exec.so --app-domain <files>/ntdll.dll (可选)\n$ libwrealimage_exec.so --app-domain <files>/system32 cmd.exe (可选)\n");
-        scroll.addView(logView, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        scrollParams.topMargin = dp(8);
-        root.addView(scroll, scrollParams);
+        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n$ libwnrealntdll_exec.so --app-domain <files>/ntdll.dll (可选)\n$ libwrealimage_exec.so --app-domain <files>/system32 cmd.exe (可选)\n$ libwnrealinit_exec.so --app-domain <files>/root/Windows/System32 cmd.exe (可选)\n");
+        root.addView(logView, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 8));
         return root;
     }
 
@@ -175,8 +174,8 @@ public final class MainActivity extends Activity {
         runButton.setEnabled(false);
         statusView.setText("正在运行探针…");
         statusView.setTextColor(COLOR_WARN);
-        summaryView.setText("依次执行 wnprobe、wnkernel、wnpe 与可选的 wnrealntdll、wrealimage 检查");
-        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n$ libwnrealntdll_exec.so --app-domain <files>/ntdll.dll (可选)\n$ libwrealimage_exec.so --app-domain <files>/system32 cmd.exe (可选)\n\n");
+        summaryView.setText("依次执行 wnprobe、wnkernel、wnpe 与可选的 wnrealntdll、wrealimage、wnrealinit 检查");
+        logView.setText("$ libwnprobe_exec.so --app-domain\n$ libwnkernel_exec.so --app-domain\n$ libwnpe_exec.so --app-domain\n$ libwnrealntdll_exec.so --app-domain <files>/ntdll.dll (可选)\n$ libwrealimage_exec.so --app-domain <files>/system32 cmd.exe (可选)\n$ libwnrealinit_exec.so --app-domain <files>/root/Windows/System32 cmd.exe (可选)\n\n");
         final android.content.Context appContext = getApplicationContext();
         Thread worker = new Thread(() -> {
             final ProbeRunner.Result result = ProbeRunner.run(appContext);

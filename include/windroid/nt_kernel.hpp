@@ -20,12 +20,15 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "windroid/address_space.hpp"
 #include "windroid/file_system.hpp"
 #include "windroid/object_manager.hpp"
 #include "windroid/section_manager.hpp"
 #include "windroid/svc_trap.hpp"
+#include "windroid/virtual_memory_backend.hpp"
 
 namespace windroid {
 
@@ -42,6 +45,17 @@ struct NtKernelOptions {
     SectionServicesOptions section_services{};
     SyscallTraceSink trace_sink = nullptr;
     void* trace_user_data = nullptr;
+    // Optional: mirror AddressSpace into real host mappings after each
+    // dispatched service. Null keeps the pure bookkeeping model.
+    VirtualMemoryBackend* memory_backend = nullptr;
+};
+
+// A PE image mapped into the guest address space. Recorded so that
+// NtQueryVirtualMemory(MemoryImageInformation) can describe it the way the
+// Windows loader and RtlLookupFunctionTable expect.
+struct LoadedImageInfo {
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
 };
 
 class NtKernel {
@@ -62,6 +76,11 @@ public:
     NtFileServices& file_services() noexcept { return file_services_; }
     const NtFileServices& file_services() const noexcept { return file_services_; }
 
+    // Registers a mapped PE image (base + SizeOfImage) for image queries.
+    void register_loaded_image(std::uint64_t base, std::uint64_t size) {
+        loaded_images_.push_back(LoadedImageInfo{base, size});
+    }
+
     // Dispatches `instruction` (the 32-bit little-endian word at frame.pc).
     // Unbound services are answered with STATUS_NOT_IMPLEMENTED and traced;
     // they never crash the session. Not re-entrant per kernel object: one
@@ -73,6 +92,11 @@ public:
     bool termination_requested() const noexcept { return termination_requested_; }
     std::uint32_t exit_status() const noexcept { return exit_status_; }
 
+    // Host page-table backend diagnostics. memory_backend_failed() latches
+    // after the first failed sync; memory_backend_error() describes it.
+    bool memory_backend_failed() const noexcept { return memory_backend_failed_; }
+    const std::string& memory_backend_error() const noexcept { return memory_backend_error_; }
+
 private:
     void register_builtin_handlers();
     static NtFileServices::Options file_services_options() noexcept;
@@ -80,10 +104,12 @@ private:
     static std::uint64_t handle_close(SyscallCall& call) noexcept;
     static std::uint64_t handle_terminate_process(SyscallCall& call) noexcept;
     static std::uint64_t handle_allocate_virtual_memory(SyscallCall& call) noexcept;
+    static std::uint64_t handle_allocate_virtual_memory_ex(SyscallCall& call) noexcept;
     static std::uint64_t handle_free_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_protect_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_query_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_query_system_information(SyscallCall& call) noexcept;
+    static std::uint64_t handle_query_system_information_ex(SyscallCall& call) noexcept;
 
     // Declaration order matters: trap_ references syscalls_, section_services_
     // references address_space_, and the service members are constructed
@@ -96,6 +122,10 @@ private:
     SvcTrap trap_;
     bool termination_requested_ = false;
     std::uint32_t exit_status_ = 0;
+    VirtualMemoryBackend* memory_backend_ = nullptr;
+    bool memory_backend_failed_ = false;
+    std::string memory_backend_error_;
+    std::vector<LoadedImageInfo> loaded_images_;
 };
 
 }  // namespace windroid

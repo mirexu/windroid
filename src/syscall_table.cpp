@@ -38,6 +38,18 @@ bool SyscallTable::register_handler(std::string_view name, SyscallHandler handle
     return true;
 }
 
+bool SyscallTable::replace_handler(std::string_view name, SyscallHandler handler) {
+    if (handler == nullptr || !has_nt_prefix(name)) {
+        return false;
+    }
+    const auto existing = handlers_.find(std::string(name));
+    if (existing == handlers_.end()) {
+        return false;
+    }
+    existing->second = handler;
+    return true;
+}
+
 BindReport SyscallTable::bind_image(const PeImage& image, std::string_view module_name) {
     BindReport report;
     for (const PeExport& export_entry : image.exports()) {

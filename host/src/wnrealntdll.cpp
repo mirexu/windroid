@@ -361,8 +361,8 @@ int main(int argc, char** argv) {
         write_entry != nullptr && write_entry->number == ssn_write &&
         close_entry != nullptr && close_entry->number == ssn_close &&
         term_entry != nullptr && term_entry->number == ssn_term;
-    const bool bind_ok = bind_report.bound == 26u && bind_report.issues.empty() && entries_ok;
-    check(bind_ok, "bind all 26 implemented NT services by export name with real PE-derived SSNs");
+        const bool bind_ok = bind_report.bound == 29u && bind_report.issues.empty() && entries_ok;
+    check(bind_ok, "bind all 29 implemented NT services by export name with real PE-derived SSNs");
     if (!entries_ok) {
         std::printf("FAILED (checks=%d failures=%d)\n", check.checks, check.failures);
         return 1;

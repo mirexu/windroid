@@ -103,6 +103,8 @@
 
 **后续进展（2027-01-01，v0.5.0）**：静态加载路径（[ADR-0007](../adr/0007-real-image-static-loader.md)）已补上真实镜像的 API Set（`.apiset` v6、984 条目、版本回退、调用方感知二级重定向）、转发导出（限制深度/循环）、`IMAGE_REL_BASED_DIR64` 基址重定位与 IAT 修复校验。`wrealimage` 对 `cmd.exe` 闭包得到 5 个模块、2439 个导入全部修复、IAT 0 不匹配；`user32.dll`（9 模块、4296 导入）与 `win32u.dll` 闭包同样 PASS；真机 App 域第五阶段同样 PASS（五阶段 66/66，[evidence](../evidence/)）。这些都只是**静态加载验证**，不执行微软代码：入口执行仍需解决门控覆盖（`win32u` 的 1499 个桩、非服务桩函数）、PEB/TEB/`KUSER_SHARED_DATA`、TLS、异常分发与真实 NT 服务覆盖。
 
+**后续进展（2027-01-01，v0.6.0）**：M2 的真实执行里程碑已达成：`wnrealinit` 在普通 Android App 进程内构造 PEB/TEB/`KUSER_SHARED_DATA`/LDR 与宿主页后备，加载用户自备的真实 `cmd.exe` 闭包与 NLS/MUI，经真实 `ntdll.dll` 的 `LdrInitializeThunk` 加载器路径初始化并受控执行 `cmd.exe /c ver` 与 `/c dir C:\`，真机 App 域六阶段 **70/70 PASS**（`result=PASS checks=70 failures=0 exit=0 elapsedMs=1725`），`ver` 输出 `Microsoft Windows [Version 10.0.26300.0]`，进程干净退出。实现、边界与证据见 [ADR-0008](../adr/0008-real-cmd-execution.md) 与 [evidence](../evidence/README.md)。这仍是受控研究运行时，不是通用 Windows 会话：尚无交互式控制台/CSR、通用多进程与线程/异常/APC、`win32u` 服务桩覆盖、网络、图形与完整 Win32 子系统；其它 Windows build/OEM 未验证。
+
 ## 5. 工程化与测试
 
 - 新增 core 模块 `include/windroid/service_stub_scan.hpp` / `src/service_stub_scan.cpp`：`scan_service_stubs(const PeImage&)` 返回每个桩的名字、序号、RVA、SSN，以及 16 字节对齐/`ret`/零填充标志和统计（命名导出、桩数、唯一 SSN 数、SSN 范围、forwarder 数、非桩数）。
@@ -114,5 +116,5 @@
 
 1. ~~为真实桩拦截方案写 ADR/RFC~~ → 已完成（[ADR-0006](../adr/0006-gate-stub-rewrite.md)、[ADR-0007](../adr/0007-real-image-static-loader.md)）；剩余：把门控覆盖从 `ntdll` 16 字节服务槽扩展到 `win32u`/非服务桩函数与更广的原版调用方。
 2. 扩样本到更多 Windows 11 ARM64 build 与 24H2/25H2 等版本，验证 SSN 区间/冲突、导出集合变化与桩形态（CI 不含真实镜像，人工本地执行 `wrealinspect` 并更新派生元数据）。
-3. ~~准备 API Set/forwarder 与重定位~~ → 已完成静态加载器（`ApiSetMap`/`RealModuleLoader`）；剩余：准备 PEB/TEB、`KUSER_SHARED_DATA`、TLS、异常/调试端口与真实 NT 服务覆盖，迈向执行真实 `ntdll.dll`/`cmd.exe` 入口；在此之前不宣称“真实 Windows 程序可运行”。
+3. ~~准备 API Set/forwarder 与重定位~~ → 已完成静态加载器（`ApiSetMap`/`RealModuleLoader`）；~~迈向执行真实 `ntdll.dll`/`cmd.exe` 入口~~ → v0.6.0 已在单机型、用户自备 build 26300.9457 样本上受控执行真实 `cmd.exe /c ver`、`/c dir C:\`（ADR-0008，70/70）。剩余：交互式控制台/CSR、通用进程/线程/TLS/异常/APC、完整 NT 服务与 `win32u` 运行时覆盖，其它 Windows build 与机型验证；在此之前不宣称“可运行任意真实 Windows 程序”。
 4. 静态加载器后续：为 `wrealimage` 增加更多真实根与不确定性检查（保护视图、TLS 目录、控制流守卫等）、在 Android 真机上作为可选第五阶段持续保留；证据仅保存工具输出，不保存微软二进制。

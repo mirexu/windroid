@@ -1,6 +1,6 @@
 # ADR-0007：真实 Windows 镜像的静态加载验证（API Set、转发导出、重定位与 IAT 修复）
 
-- 状态：已接受并实现（2027-01-01）
+- 状态：已接受并实现（2027-01-01）；v0.6.0 的真实执行路径由 [ADR-0008](0008-real-cmd-execution.md) 补充，本 ADR 的 `RealModuleLoader`/`ApiSetMap` 继续作为加载基础，`wrealimage` 工具仍只做静态验证。
 - 决策者：WinDroid 核心团队
 - 相关：[ADR-0005](0005-dynamic-service-binding.md)、[ADR-0006](0006-gate-stub-rewrite.md)、[真实 Windows 镜像验证](../research/real-windows-images.md)
 

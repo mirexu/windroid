@@ -100,6 +100,11 @@ struct RealLoadOptions {
     bool resolve_delay_imports = false;
     // First address used when a module's preferred base is already occupied.
     std::uint64_t fallback_base_start = 0x10000000000ull;
+    // Highest address (exclusive) the loader may place an image at. Zero means
+    // the core's default. A host with a smaller user virtual-address space
+    // (for example a 39-bit Linux process) can lower this so images whose
+    // preferred base is out of reach are relocated into the reachable range.
+    std::uint64_t max_load_address = 0;
 };
 
 using RealModuleReader =

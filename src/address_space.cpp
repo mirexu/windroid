@@ -397,6 +397,69 @@ std::uint32_t AddressSpace::protect(std::uint64_t* base, std::uint64_t* size,
     return kStatusSuccess;
 }
 
+std::uint32_t AddressSpace::protect_view_pages(std::uint64_t* base, std::uint64_t* size,
+                                               std::uint32_t new_protection,
+                                               std::uint32_t* old_protection) {
+    if (!valid_ || base == nullptr || size == nullptr || old_protection == nullptr) {
+        return kStatusInvalidParameter;
+    }
+    if (!is_valid_protection(new_protection)) {
+        return kStatusInvalidPageProtection;
+    }
+    if (*size == 0) {
+        return kStatusInvalidParameter;
+    }
+    const std::uint64_t page = config_.page_size;
+    const std::uint64_t begin = align_down(*base, page);
+    std::uint64_t rounded_size = 0;
+    if (!align_up(*size, page, &rounded_size)) {
+        return kStatusInvalidParameter;
+    }
+    if (begin < config_.minimum_address || begin >= config_.limit_address ||
+        rounded_size > config_.limit_address - begin) {
+        return kStatusInvalidParameter;
+    }
+    const std::uint64_t end = begin + rounded_size;
+
+    std::uint64_t cursor = begin;
+    std::uint32_t previous = 0;
+    bool first = true;
+    for (const MemoryRegion& region : regions_) {
+        const std::uint64_t region_end = region.base + region.size;
+        if (region_end <= cursor) {
+            continue;
+        }
+        if (cursor >= end) {
+            break;
+        }
+        if (region.base > cursor) {
+            return kStatusNotCommitted;
+        }
+        if (region.state != RegionState::Commit) {
+            return kStatusNotCommitted;
+        }
+        if (region.type != kMemMapped && region.type != kMemImage) {
+            return kStatusNotSupported;
+        }
+        if (first) {
+            previous = region.protection;
+            first = false;
+        }
+        cursor = std::min(region_end, end);
+    }
+    if (cursor < end) {
+        return kStatusNotCommitted;
+    }
+
+    rewrite_range(regions_, begin, end, [new_protection](MemoryRegion& region) {
+        region.protection = new_protection;
+    });
+    *base = begin;
+    *size = rounded_size;
+    *old_protection = previous;
+    return kStatusSuccess;
+}
+
 std::uint32_t AddressSpace::map(std::uint64_t* base, std::uint64_t* size,
                                 std::uint32_t protection, std::uint32_t type) {
     if (!valid_ || base == nullptr || size == nullptr) {

@@ -90,9 +90,9 @@ std::uint64_t get_u64(const std::byte* raw, std::size_t offset) {
 
 WD_TEST(nt_kernel_registers_builtin_handlers_by_name) {
     NtKernel kernel;
-    // 6 core memory services + 10 synchronization services + 4 section services
-    // + 6 file services (7 exports, NtClose already registered by the kernel).
-    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(26));
+    // 9 core services + 9 unique synchronization services + 4 section services
+    // + 7 unique file services (NtClose is shared and registered once).
+    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(29));
     WD_CHECK_EQ(kernel.syscalls().bound_count(), std::size_t(0));
     WD_CHECK(kernel.syscalls().find("NtTerminateProcess") == nullptr);  // registered, not yet bound
 
@@ -112,6 +112,61 @@ WD_TEST(nt_kernel_registers_builtin_handlers_by_name) {
     WD_CHECK(kernel.syscalls().find("NtDoesNotExist") == nullptr);
     WD_CHECK(!kernel.termination_requested());
     WD_CHECK_EQ(kernel.exit_status(), std::uint32_t(0));
+}
+
+WD_TEST(nt_kernel_mirrors_address_space_through_optional_host_backend) {
+    struct RecordingBackend final : VirtualMemoryBackend {
+        int calls = 0;
+        bool fail = false;
+        std::uint64_t last_allocated = 0;
+        bool sync(const AddressSpace& space, std::string* error) override {
+            calls += 1;
+            if (fail) {
+                if (error != nullptr) {
+                    *error = "injected page-table failure";
+                }
+                return false;
+            }
+            last_allocated = 0;
+            for (const MemoryRegion& region : space.regions()) {
+                if (region.state == RegionState::Commit) {
+                    last_allocated += region.size;
+                }
+            }
+            return true;
+        }
+    };
+
+    RecordingBackend backend;
+    NtKernelOptions options;
+    options.memory_backend = &backend;
+    NtKernel kernel(options);
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtAllocateVirtualMemory", kSsnAllocate}}).bound,
+                std::size_t(1));
+
+    std::uint64_t base = 0x10000000;
+    std::uint64_t size = 0x2000;
+    Invocation call = invoke(kernel, kSsnAllocate,
+                             {kCurrentProcessHandle, addr_of(&base), 0, addr_of(&size),
+                              kMemCommit | kMemReserve, kPageReadWrite, 0, 0});
+    WD_CHECK_EQ(call.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(backend.calls, 1);
+    WD_CHECK_EQ(backend.last_allocated, std::uint64_t(0x2000));
+    WD_CHECK(!kernel.memory_backend_failed());
+
+    // A failing host mirror turns the successful model result into
+    // STATUS_NO_MEMORY in the trapped frame and latches the diagnostic.
+    backend.fail = true;
+    std::uint64_t base2 = 0x20000000;
+    std::uint64_t size2 = 0x1000;
+    Invocation failed = invoke(kernel, kSsnAllocate,
+                               {kCurrentProcessHandle, addr_of(&base2), 0, addr_of(&size2),
+                                kMemCommit | kMemReserve, kPageReadWrite, 0, 0});
+    WD_CHECK_EQ(failed.outcome.result, std::uint64_t(kStatusNoMemory));
+    WD_CHECK_EQ(failed.frame.x[0], std::uint64_t(kStatusNoMemory));
+    WD_CHECK_EQ(failed.outcome.result, failed.frame.x[0]);
+    WD_CHECK(kernel.memory_backend_failed());
+    WD_CHECK_EQ(kernel.memory_backend_error(), std::string("injected page-table failure"));
 }
 
 WD_TEST(nt_kernel_serves_allocate_query_protect_decommit_release_roundtrip) {
@@ -477,6 +532,61 @@ WD_TEST(nt_kernel_query_virtual_memory_validates_class_length_buffer_and_address
     WD_CHECK_EQ(get_u32(gap, 32), kMemFree);
     WD_CHECK_EQ(get_u32(gap, 36), std::uint32_t(0));
     (void)no_args;
+}
+
+WD_TEST(nt_kernel_query_virtual_memory_reports_region_information) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQueryVirtualMemory", kSsnQueryVm}}).bound,
+                std::size_t(1));
+    std::uint64_t base = 0x10000000;
+    std::uint64_t size = 0x2000;
+    WD_CHECK_EQ(kernel.address_space().allocate(&base, &size, kMemCommit | kMemReserve,
+                                                kPageReadWrite),
+                kStatusSuccess);
+    std::uint64_t image_base = 0x20000000;
+    std::uint64_t image_size = 0x4000;
+    WD_CHECK_EQ(kernel.address_space().map(&image_base, &image_size, kPageExecuteWriteCopy,
+                                           kMemImage),
+                kStatusSuccess);
+
+    std::byte buffer[48] = {};
+    std::uint64_t return_length = 0;
+    Invocation r = invoke(kernel, kSsnQueryVm,
+                          {kCurrentProcessHandle, 0x10001000, 3, addr_of(buffer), 48,
+                           addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(return_length, std::uint64_t(48));
+    WD_CHECK_EQ(get_u64(buffer, 0), std::uint64_t(0x10000000));   // AllocationBase
+    WD_CHECK_EQ(get_u32(buffer, 8), kPageReadWrite);               // AllocationProtect
+    WD_CHECK_EQ(get_u32(buffer, 12), kMemPrivate);                 // RegionType
+    WD_CHECK_EQ(get_u64(buffer, 16), std::uint64_t(0x2000));      // RegionSize
+    WD_CHECK_EQ(get_u64(buffer, 24), std::uint64_t(0x2000));      // CommitSize
+    WD_CHECK_EQ(get_u64(buffer, 32), std::uint64_t(0));           // PartitionId
+    WD_CHECK_EQ(get_u64(buffer, 40), std::uint64_t(0xFFFFFFFFu)); // NodePreference
+
+    // A mapped image is reported as the image allocation type (0x01000000),
+    // which is what RtlpResMappingSize-family code expects at offset 12.
+    r = invoke(kernel, kSsnQueryVm,
+               {kCurrentProcessHandle, 0x20002000, 3, addr_of(buffer), 48,
+                addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(get_u64(buffer, 0), std::uint64_t(0x20000000));
+    WD_CHECK_EQ(get_u32(buffer, 8), kPageExecuteWriteCopy);
+    WD_CHECK_EQ(get_u32(buffer, 12), kMemImage);
+    WD_CHECK_EQ(get_u64(buffer, 16), std::uint64_t(0x4000));
+
+    r = invoke(kernel, kSsnQueryVm,
+               {kCurrentProcessHandle, 0x10000000, 3, addr_of(buffer), 47,
+                addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    r = invoke(kernel, kSsnQueryVm,
+               {kCurrentProcessHandle, 0x10000000, 3, 0, 48,
+                addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusAccessViolation));
+    r = invoke(kernel, kSsnQueryVm,
+               {kCurrentProcessHandle, kDefaultMaximumUserAddress, 3, addr_of(buffer), 48,
+                addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInvalidAddress));
 }
 
 WD_TEST(nt_kernel_query_system_information_serves_basic_class_with_custom_config) {

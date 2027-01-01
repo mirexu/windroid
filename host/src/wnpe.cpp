@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
     const windroid::SyscallEntry* const write_entry = kernel.syscalls().find("NtWriteFile");
     const windroid::SyscallEntry* const term_entry = kernel.syscalls().find("NtTerminateProcess");
     const bool bind_ok = bind_report.bound == services.size() && bind_report.issues.empty() &&
-                         kernel.syscalls().handler_count() == 26 &&
+        kernel.syscalls().handler_count() == 29 &&
                          write_entry != nullptr && write_entry->number == kSsnWriteFile &&
                          term_entry != nullptr && term_entry->number == kSsnTerminateProcess;
     check(bind_ok, "bind NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess by name from synthetic ntdll.dll exports");
