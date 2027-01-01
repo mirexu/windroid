@@ -6,8 +6,10 @@
 
 namespace windroid::test_fixture {
 
-// Minimal ARM64 Windows PE32+ executable: NtCreateFile -> NtWriteFile ->
-// NtClose -> NtTerminateProcess through an import table for ntdll.dll.
+// hello.exe: minimal ARM64 Windows PE32+ executable that calls
+// NtCreateFile -> NtWriteFile -> NtClose -> NtTerminateProcess through
+// its IAT for ntdll.dll. The real-ntdll variant links the same import
+// names but never sets x8=18 itself (it poisons x8 with #0xFFFF).
 inline constexpr unsigned char kHelloPeImage[2048] = {
     0x4D, 0x5A, 0x78, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

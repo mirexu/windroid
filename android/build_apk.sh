@@ -130,10 +130,10 @@ log "configuring native probes (arm64-v8a, android-29, Release)"
     -DCMAKE_TOOLCHAIN_FILE="$(native_path "$NDK/build/cmake/android.toolchain.cmake")" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
-log "building wnprobe, wnkernel and wnpe"
-"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe wnkernel wnpe --parallel
+log "building wnprobe, wnkernel, wnpe and wnrealntdll"
+"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe wnkernel wnpe wnrealntdll --parallel
 NATIVE_DIR="$OUT/native/host"
-for pair in "wnprobe:libwnprobe_exec.so" "wnkernel:libwnkernel_exec.so" "wnpe:libwnpe_exec.so"; do
+for pair in "wnprobe:libwnprobe_exec.so" "wnkernel:libwnkernel_exec.so" "wnpe:libwnpe_exec.so" "wnrealntdll:libwnrealntdll_exec.so"; do
     target="${pair%%:*}"
     libname="${pair#*:}"
     [ -f "$NATIVE_DIR/$target" ] || die "$target binary not produced at $NATIVE_DIR/$target"
@@ -172,7 +172,7 @@ rm -f "$RES_ZIP" "$BASE_APK"
     --manifest "$(native_path "$ROOT/android/AndroidManifest.xml")" \
     -I "$(native_path "$ANDROID_JAR")" \
     --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code 3 --version-name 0.3.0 \
+    --version-code 4 --version-name 0.4.0 \
     "$(native_path "$RES_ZIP")"
 
 # ---------------------------------------------------------------- assemble APK
@@ -185,22 +185,25 @@ log "packaging APK"
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnprobe_exec.so")" \
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnkernel_exec.so")" \
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnpe_exec.so")" \
+    "$(native_path "$OUT/package/lib/arm64-v8a/libwnrealntdll_exec.so")" \
     "$(native_path "$UNSIGNED_APK")" <<'PY'
 import os
 import sys
 import zipfile
 
-base_apk, dex_dir, wnprobe_lib, wnkernel_lib, wnpe_lib, out_apk = sys.argv[1:7]
+base_apk, dex_dir, wnprobe_lib, wnkernel_lib, wnpe_lib, wnrealntdll_lib, out_apk = sys.argv[1:8]
 with zipfile.ZipFile(base_apk, "r") as src, zipfile.ZipFile(out_apk, "w", zipfile.ZIP_DEFLATED) as dst:
     for item in src.infolist():
         data = src.read(item.filename)
         dst.writestr(item, data)
     dst.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
     # Native probes: stored uncompressed so zipalign -P 16 can page-align them;
-    # both ELFs are linked with 16 KiB PT_LOAD alignment.
+    # all ELFs are linked with 16 KiB PT_LOAD alignment.
     dst.write(wnprobe_lib, "lib/arm64-v8a/libwnprobe_exec.so", compress_type=zipfile.ZIP_STORED)
     dst.write(wnkernel_lib, "lib/arm64-v8a/libwnkernel_exec.so", compress_type=zipfile.ZIP_STORED)
     dst.write(wnpe_lib, "lib/arm64-v8a/libwnpe_exec.so", compress_type=zipfile.ZIP_STORED)
+    # wnrealntdll embeds no Microsoft binary: it reads the user's ntdll.dll path.
+    dst.write(wnrealntdll_lib, "lib/arm64-v8a/libwnrealntdll_exec.so", compress_type=zipfile.ZIP_STORED)
 print("packaged:", out_apk)
 PY
 

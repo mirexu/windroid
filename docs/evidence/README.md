@@ -2,12 +2,50 @@
 
 这里保存 WinDroid 探针在真实 Android 设备上的原始运行结果，供复查与回归对比。
 
+## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.4.0（真实 `ntdll.dll` 加载、内存门控改写与自制 `hello_real.exe` 执行，65/65）
+
+| 项目 | 值 |
+| --- | --- |
+| 设备 | HONOR `BKQ-AN00`（`ro.product.model=BKQ_AN00`，`ro.product.device=HNBKQS`） |
+| 系统 | Android 17 / API 37，arm64-v8a，build type `user`、`ro.debuggable=0` |
+| 内核 | `6.12.81-android16-6-g890797cbdad4-abogki586174351-4k` |
+| 测试包 | `dev.windroid.app`（debug 签名，minSdk 29 / targetSdk 34，versionCode 4 / versionName 0.4.0，APK 16,794,391 字节，SHA-256 `78716d6f024d351c119d1a5aedf84350d27f8180d48799f8958516df20cc4d84`，四个原生库均 16 KiB 对齐） |
+| 真实样本 | 用户自备的 Windows 11 Pro China Only ARM64 build 26300.9457 `ntdll.dll`（4,359,168 字节，SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`），仅在真机测试时临时放入 App 私有 `files/ntdll.dll`，**不入库、不随 APK 分发** |
+| 运行方式 | 安装 APK 后把 `ntdll.dll` 放入 `files/`，启动 App：普通应用进程内依次运行 `libwnprobe_exec.so`（14 项）、`libwnkernel_exec.so`（20 项）、`libwnpe_exec.so`（13 项）与 `libwnrealntdll_exec.so`（18 项） |
+| 结果 | **`result=PASS checks=65 failures=0 exit=0 elapsedMs=1122`；stage 1 `ALL PASS (14 checks)`；stage 2 `ALL PASS (20 checks)`；stage 3 `ALL PASS (13 checks)`；stage 4 `ALL PASS (18 checks)`** |
+
+文件：
+
+- [`app-domain-real-ntdll-honor-bkq-an00.txt`](app-domain-real-ntdll-honor-bkq-an00.txt)：`adb exec-out run-as dev.windroid.app cat files/probe-report.txt` 取回的完整原始合并报告（2027-01-01 11:28:09）。stage 4 关键实际输出行：
+  - `[PASS] user-supplied ntdll.dll parses as ARM64 PE32+ (PeImage + PeExecutable)`
+  - `[PASS] every ntdll syscall stub has the 16-byte aligned svc/ret/zero shape`
+  - `[PASS] real ntdll exports NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess stubs`
+  - `[PASS] bind all 26 implemented NT services by export name with real PE-derived SSNs`
+  - `[PASS] real ntdll.dll sections laid out at their RVAs (SizeOfImage bytes)`
+  - `[INFO] gate rewrite: requested=979 patched=979 skipped=0`
+  - `[PASS] rewrite every real ntdll syscall stub in memory to movz x8,#18; svc #ssn; ret`
+  - `[PASS] AddressSpace records the rewritten RX ntdll.dll image and its mapped stubs have gate shape`
+  - `[PASS] hello_real.exe (sets x8=0xFFFF before imported calls) parses as ARM64 PE32+`
+  - `[PASS] resolve_imports patches all 4 IAT slots with real ntdll export addresses`
+  - `[PASS] AddressSpace records hello_real.exe as an RX MEM_IMAGE allocation`
+  - `[PASS] install SIGSYS service handler and SIGSEGV/SIGILL/SIGBUS/SIGABRT crash handlers`
+  - `[INFO] event[0]: ssn=0x55 result=0x00000000`、`event[1]: ssn=0x8`、`event[2]: ssn=0xf`、`event[3]: ssn=0x2c`（SSN 取自真实 `ntdll.dll` 导出桩，而非合成表）
+  - `[PASS] guest executed without SIGSEGV/SIGILL/SIGBUS/SIGABRT`
+  - `[PASS] guest reached NtTerminateProcess(CurrentProcess, 0) via a real gated ntdll stub`
+  - `[PASS] guest called the real-SSN sequence NtCreateFile -> NtWriteFile -> NtClose -> NtTerminateProcess, all STATUS_SUCCESS`
+  - `[PASS] all 4 guest svc traps from rewritten ntdll stubs dispatched/resumed on the alternate stack`
+  - `[PASS] C:\windroid-hello.txt contains the 33-byte message written through real ntdll SSNs`
+  - `ALL PASS (18 checks)`
+- 说明：本次未采集界面截图（设备锁屏导致 `screencap` 只能得到黑屏/锁屏画面，已从证据目录移除该无关 PNG）；权威证据是上述 App 原始合并报告。真实 `ntdll.dll` 仅在本机与真机使用；APK 内不含任何微软二进制，未放置 `files/ntdll.dll` 时 stage 4 输出 `SKIP (real ntdll.dll not supplied)` 并以 0 退出（前三阶段 47 项）。
+- 调试记录（不掩盖问题）：v0.4.0 首轮 stage 4 失败于 `gate rewrite: requested=979 patched=489 skipped=490`。原因：真实 `ntdll.dll` 的 `Nt*`/`Zw*` 别名导出共享同一 16 字节槽位，第一遍逐导出改写后，第二遍遇到的是已改写槽位而被跳过；修复后 `src/gate_stub.cpp` 在同一轮内对“同 RVA + 同 SSN 且槽位已是该 SSN 的门控桩”按已处理计数（冲突 SSN 仍拒绝），并新增宿主单测覆盖别名与冲突场景，真机重跑通过。
+- 实现与决策见 [ADR-0006](../adr/0006-gate-stub-rewrite.md)；代码 `include/windroid/gate_stub.hpp`、`src/gate_stub.cpp`、`host/src/wnrealntdll.cpp`、`tools/guest-hello/hello.S`（`-DWINDROID_REAL_NTDLL`）。
+
 ## 2027-01-01 · 真实 Windows 11 ARM64 build 26300.9457 · `wrealinspect` 结构扫描（非运行证据）
 
 - 样本来源：用户本机提供的 Windows 11 Pro China Only ARM64 简体中文 ISO（仓库外，不入库）；提取的微软二进制不进入本仓库。
 - 工具：`host/wrealinspect`（便携命令行，只读扫描 PE 导出目录与服务桩，并验证 `PeExecutable` 解析/布局）。
 - [`real-image-scan-windows11-26300.9457.txt`](real-image-scan-windows11-26300.9457.txt)：`ntdll.dll`、`win32u.dll`、`kernel32.dll`、`KernelBase.dll`、`cmd.exe` 五个镜像的完整原始输出。`ntdll` 2509 个命名导出 / 979 个服务桩 / 489 个唯一 SSN（`0x0..0x1e8`）；`win32u` 1552 个命名导出 / 1499 个服务桩 / 1499 个唯一 SSN（`0x1000..0x15da`）；全部服务桩 16 字节对齐、`svc #imm16; ret` + 8 字节零填充。五个镜像均通过 `PeExecutable::parse` 与 `layout`。
-- 分析、样本哈希与重要限制见 [真实 Windows 镜像验证](../research/real-windows-images.md)。**这是结构验证，不是运行验证**：原版 Windows 二进制未被执行；真实桩不设置 `x8`，当前依赖 `x8=18` 的 seccomp 门控原型不能直接接管原版 `ntdll`。
+- 分析、样本哈希与重要限制见 [真实 Windows 镜像验证](../research/real-windows-images.md)。**本条目本身是结构验证，不是运行验证**；随后发布的 v0.4.0 `wnrealntdll` 已在真机加载该真实 `ntdll.dll` 并在内存中把 979 个服务槽改写为 `x8=18` 门控桩后由自制 `hello_real.exe` 执行（见上一条）。该验证仍不是“运行真实 Windows 程序”：`win32u`/`kernel32`/`cmd.exe` 等尚未执行。
 
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.2.0（wnprobe + wnkernel，34/34）
 
@@ -73,9 +111,13 @@ adb uninstall dev.windroid.app 2>/dev/null
 adb install android/build/WinDroid-probe-debug.apk
 adb shell am start -n dev.windroid.app/.MainActivity
 
-# 3) 取回报告（等待几秒让 wnprobe 与 wnkernel 两个阶段运行完毕；期望 result=PASS checks=34 failures=0 exit=0）
+# 3) 取回报告（等待几秒让各阶段运行完毕；有用户自备 ntdll.dll 时期望 result=PASS checks=65 failures=0 exit=0，否则 checks=47 且 stage 4 为 SKIP）
 adb shell run-as dev.windroid.app cat files/probe-report.txt
 adb exec-out run-as dev.windroid.app cat files/probe-report.txt > probe-report.txt
+
+# 3b) （可选，仅本机调试）把用户自备的真实 Windows 11 ARM64 ntdll.dll 放入 App 私有目录；样本不入库、不随 APK 分发
+adb push ntdll.dll /data/local/tmp/ntdll.dll
+adb shell "cat /data/local/tmp/ntdll.dll | run-as dev.windroid.app sh -c 'cat > files/ntdll.dll'"
 ```
 
 ## 同一设备的其它已验证路径
@@ -87,5 +129,5 @@ adb exec-out run-as dev.windroid.app cat files/probe-report.txt > probe-report.t
 ## 已知差异与限制
 
 - 应用进程继承 zygote 的 seccomp 策略：在 HONOR Android 17 上，未装 SIGSYS 处理器时父进程的 raw `svc #0` x8=18 被 `SECCOMP_RET_TRAP` 终止（Java 侧 `exit=159`），所以 App 模式使用 `--app-domain` 跳过父进程该隔离探测，14 项检查中第 14 项相应变为确认父进程 `getpid()` 正常。其它机型/Android 版本/OEM 的策略可能不同，欢迎提交兼容性矩阵报告。
-- 证据仅证明**探针链路**（`svc` → seccomp/SIGSYS → `SvcTrap` → 用户态处理器 → 寄存器写回）与 **`wnkernel` 驱动的 `NtKernel` 核心服务**在普通 App 进程内可运行；服务绑定使用的是合成 PE 镜像，**不代表**已实现真实 Windows PE 加载/执行、Win32 子系统或可运行 Windows 程序。
-- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；v0.2.0 判定以 `result=PASS`、`checks=34`、`failures=0`、`exit=0` 及两个阶段的 `ALL PASS` 为准；v0.1.0 历史证据以 `checks=14` 为准。
+- 证据证明**探针链路**（`svc` → seccomp/SIGSYS → `SvcTrap` → 用户态处理器 → 寄存器写回）与 **`wnkernel` 驱动的 `NtKernel` 核心服务**在普通 App 进程内可运行；v0.4.0 进一步证明真实 `ntdll.dll` 的 979 个服务槽可在内存中被门控改写（489 个唯一 SSN，别名共享槽位）并由自制 `hello_real.exe` 调用真实 `ntdll` 门控桩驱动 `NtKernel`。但这**不代表**已实现真实 Windows 程序/系统进程、`win32u`/Win32 子系统、PEB/TEB 或完整加载器；`wnkernel`/`wnpe` 的绑定仍基于合成 PE 镜像，`wnrealntdll` 的 guest 仍是自制 PE。
+- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；v0.4.0 判定以 `result=PASS`、`checks=65`、`failures=0`、`exit=0` 及四个阶段的 `ALL PASS` 为准（未提供真实 `ntdll.dll` 时为 47/47 + SKIP）；v0.2.0 历史证据以 `checks=34` 为准；v0.1.0 历史证据以 `checks=14` 为准。

@@ -75,8 +75,8 @@ jobs:
       - name: Configure
         run: cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
 
-      - name: Build wnprobe, wnkernel and wnpe
-        run: cmake --build build-linux-arm64 --target wnprobe wnkernel wnpe --parallel
+      - name: Build wnprobe, wnkernel, wnpe and wnrealntdll
+        run: cmake --build build-linux-arm64 --target wnprobe wnkernel wnpe wnrealntdll --parallel
 
       - name: Run wnprobe
         run: ./build-linux-arm64/host/wnprobe
@@ -86,3 +86,10 @@ jobs:
 
       - name: Run wnpe
         run: ./build-linux-arm64/host/wnpe
+
+      # No Microsoft binary is downloaded or embedded in CI: without a
+      # user-supplied path the real-ntdll probe must exit 0 with SKIP.
+      - name: wnrealntdll skips cleanly without a user-supplied ntdll.dll
+        run: |
+          ./build-linux-arm64/host/wnrealntdll /nonexistent/ntdll.dll | tee /tmp/wnrealntdll.txt
+          grep -q "SKIP (real ntdll.dll not supplied)" /tmp/wnrealntdll.txt

@@ -92,14 +92,14 @@
 
 真实桩**没有** `mov w8, #18` 之类的门控指令，服务号只在 `SVC` 立即数里。当前 Android 真机原型（`wnpe`/`wnkernel`）的拦截依赖：约定 guest 在调用合成桩前把 `x8` 设为 18，进程的 seccomp 过滤器只 TRAP `x8 == 18` 的 Linux 系统调用；`SIGSYS` 处理器再从指令立即数解码 SSN 交给 `NtKernel`。因此：
 
-- 合成桩 + `x8=18` 的约定在**自制 PE 的受控调用路径**上工作良好（真机 47/47 通过）；
+- 合成桩 + `x8=18` 的约定在**自制 PE 的受控调用路径**上工作良好（v0.3.0 真机 47/47 通过）；
 - **原版 Windows 代码不会遵守这个约定**：它对 `x8` 的使用是任意的，也不会在调用 `ntdll` 桩前设置 18。若把真实 `ntdll` 直接映射后执行，`svc #imm16` 在 Linux 上并不会按立即数发起系统调用（Linux 只看 `x8`），在只有 `x8==18` 规则时既不会稳定进入我们的处理器，也可能按 guest 当时 `x8` 的值误入宿主系统调用；
 - seccomp-BPF 不能检查“指令来自哪个地址”或 `SVC` 的立即数。面向原版 `ntdll`/`cmd.exe` 需要新的拦截设计，候选方向：
   1. 加载期把 guest 使用的服务桩槽位改写成自己的门控桩（先设置 trap 标记 `x8=18`，再执行 `svc #原SSN`，返回后恢复现场），或把导入解析到门控 thunk；CLR/CFG/`pacibsp` 与代码完整性校验需要评估；
   2. guest 线程运行期间 trap 全部来自 guest 的 `svc`（需要可靠区分内核自身 syscall，例如独立的宿主服务线程/进程或信号处理路径），并保证 `x8` 不触发真实 Linux 系统调用；
   3. 其它经硬件/内核支持的陷入或重写方案。
 
-这是下一阶段（M2：原版 `ntdll` + `cmd.exe`）的首要架构决策，需新增 ADR/RFC 并在真机验证后再实现；本轮不猜测实现。
+**后续进展（2027-01-01，v0.4.0）**：已选择候选方向 1 并落地为 [ADR-0006](../adr/0006-gate-stub-rewrite.md)。`apply_gate_rewrites` 在**内存中**把真实 `ntdll.dll` 的 979 个服务槽（489 个唯一 SSN；`Nt*`/`Zw*` 别名共享槽位）改写为 `movz x8,#18; svc #ssn; ret` 门控桩；`host/wnrealntdll` 在 HONOR BKQ-AN00 App 域用真实 `ntdll.dll`（SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`）验证 `requested=979 patched=979 skipped=0`，并由自制 `hello_real.exe` 经真实 `ntdll` 门控桩以 `NtCreateFile=0x55`、`NtWriteFile=0x8`、`NtClose=0xf`、`NtTerminateProcess=0x2c` 驱动 `NtKernel`，四阶段合计 65/65（[evidence](../evidence/)）。这解决了“真实桩不设 `x8`”在**ntdll 服务桩**上的门控问题，但仍未验证真实 Windows 程序（见 ADR-0006 的代价与限制）。
 
 ## 5. 工程化与测试
 

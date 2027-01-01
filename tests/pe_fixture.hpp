@@ -183,7 +183,8 @@ struct ServiceExport {
 //   0xA00  DLL name then export names (NUL-terminated, RVA = raw + 0xE00)
 //   after strings: code stubs, 8 bytes each: svc #ssn; ret
 inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& services,
-                                              std::string_view dll_name = "svc.dll") {
+                                              std::string_view dll_name = "svc.dll",
+                                              bool real_stub_slots = false) {
     constexpr std::uint32_t kServiceRawToRva = 0xE00;
     constexpr std::uint32_t kServiceExportRaw = 0x200;
     constexpr std::uint32_t kServiceFuncsRaw = 0x500;
@@ -211,8 +212,12 @@ inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& 
         cursor += static_cast<std::uint32_t>(service.name.size()) + 1;
     }
     const std::uint32_t code_raw = align_up(cursor + 16, 16);
-    const std::uint32_t file_size = align_up(code_raw + 8 * static_cast<std::uint32_t>(count), 0x200);
+    const std::uint32_t slot_size = real_stub_slots ? 16u : 8u;
+    const std::uint32_t file_size =
+        align_up(code_raw + slot_size * static_cast<std::uint32_t>(count), 0x200);
     const std::uint32_t code_rva = code_raw + kServiceRawToRva;
+    const std::uint32_t size_of_image =
+        align_up(code_rva + slot_size * static_cast<std::uint32_t>(count), 0x1000);
 
     std::vector<std::byte> bytes(file_size, std::byte{0});
 
@@ -236,8 +241,7 @@ inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& 
     put32(bytes, kOptionalOffset + 36, 0x200u);   // FileAlignment
     put16(bytes, kOptionalOffset + 40, 10);       // MajorOperatingSystemVersion
     put16(bytes, kOptionalOffset + 48, 10);       // MajorSubsystemVersion
-    put32(bytes, kOptionalOffset + 56,
-          align_up(code_rva + 8 * static_cast<std::uint32_t>(count), 0x1000));  // SizeOfImage
+    put32(bytes, kOptionalOffset + 56, size_of_image);  // SizeOfImage
     put32(bytes, kOptionalOffset + 60, 0x200u);   // SizeOfHeaders
     put16(bytes, kOptionalOffset + 68, 3);        // Subsystem: console
     put32(bytes, kOptionalOffset + 108, 16);      // NumberOfRvaAndSizes
@@ -246,10 +250,13 @@ inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& 
 
     // One section: .rdata.
     put_string(bytes, kSectionTableOffset + 0, ".rdata");
-    put32(bytes, kSectionTableOffset + 8, 0x4000u);                 // VirtualSize
+    put32(bytes, kSectionTableOffset + 8, size_of_image - 0x1000u); // VirtualSize
     put32(bytes, kSectionTableOffset + 12, 0x1000u);                // VirtualAddress
     put32(bytes, kSectionTableOffset + 16, file_size - 0x200u);     // SizeOfRawData
     put32(bytes, kSectionTableOffset + 20, 0x200u);                 // PointerToRawData
+    // CNT_INITIALIZED_DATA | MEM_EXECUTE | MEM_READ: the synthetic service
+    // stubs live in this section and serve as the image entry point.
+    put32(bytes, kSectionTableOffset + 36, 0x60000040u);            // Characteristics
 
     // Export directory.
     put32(bytes, kServiceExportRaw + 0x0C, dll_name_offset + kServiceRawToRva);  // Name
@@ -264,15 +271,17 @@ inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& 
 
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint32_t index = static_cast<std::uint32_t>(i);
-        const std::uint32_t stub_rva = code_rva + 8 * index;
+        const std::uint32_t stub_rva = code_rva + slot_size * index;
         put32(bytes, kServiceFuncsRaw + 4 * index, stub_rva);
         put32(bytes, kServiceNamesRaw + 4 * index, name_offsets[i] + kServiceRawToRva);
         put16(bytes, kServiceOrdinalsRaw + 2 * index, static_cast<std::uint16_t>(index));
         put_string(bytes, name_offsets[i], services[i].name.c_str());
         // SVC #ssn : 0xD4000001 | (imm16 << 5); then RET.
-        put32(bytes, code_raw + 8 * index,
+        put32(bytes, code_raw + slot_size * index,
               0xD4000001u | (static_cast<std::uint32_t>(services[i].ssn) << 5));
-        put32(bytes, code_raw + 8 * index + 4, 0xD65F03C0u);
+        put32(bytes, code_raw + slot_size * index + 4, 0xD65F03C0u);
+        // With real_stub_slots the remaining 8 bytes stay zero, matching the
+        // observed Windows ARM64 ntdll/win32u layout (svc; ret; .zero 8).
     }
 
     return bytes;
@@ -280,8 +289,9 @@ inline std::vector<std::byte> make_service_pe(const std::vector<ServiceExport>& 
 
 // Parses the synthetic service image into a PeImage ready for SyscallTable.
 inline std::optional<PeImage> make_service_image(const std::vector<ServiceExport>& services,
-                                                 std::string_view dll_name = "svc.dll") {
-    const std::vector<std::byte> bytes = make_service_pe(services, dll_name);
+                                                 std::string_view dll_name = "svc.dll",
+                                                 bool real_stub_slots = false) {
+    const std::vector<std::byte> bytes = make_service_pe(services, dll_name, real_stub_slots);
     if (bytes.empty()) {
         return std::nullopt;
     }

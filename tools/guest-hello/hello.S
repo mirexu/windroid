@@ -67,7 +67,14 @@ entry:
     mov w5, #0x80               // FILE_ATTRIBUTE_NORMAL
     mov w6, #7                  // FILE_SHARE_READ | WRITE | DELETE
     mov w7, #5                  // FILE_OVERWRITE_IF
+    // The prototype path sets x8=18 in the guest. The real-ntdll gate variant
+    // poisons x8 with an unused Linux syscall number instead, so only a
+    // rewritten real Windows stub (`movz x8,#18; svc #ssn; ret`) can trap.
+#ifdef WINDROID_REAL_NTDLL_GATE
+    movz x8, #0xFFFF
+#else
     mov w8, #18                 // WinDroid trap contract: Linux syscall nr 18 in x8
+#endif
     adrp x16, __imp_NtCreateFile
     ldr x16, [x16, :lo12:__imp_NtCreateFile]
     blr x16
@@ -85,7 +92,11 @@ entry:
     adr x5, message
     mov w6, #33
     mov x7, #0
+#ifdef WINDROID_REAL_NTDLL_GATE
+    movz x8, #0xFFFF
+#else
     mov w8, #18
+#endif
     adrp x16, __imp_NtWriteFile
     ldr x16, [x16, :lo12:__imp_NtWriteFile]
     blr x16
@@ -96,7 +107,11 @@ entry:
 
     // NtClose(h)
     mov x0, x19
+#ifdef WINDROID_REAL_NTDLL_GATE
+    movz x8, #0xFFFF
+#else
     mov w8, #18
+#endif
     adrp x16, __imp_NtClose
     ldr x16, [x16, :lo12:__imp_NtClose]
     blr x16
@@ -106,7 +121,11 @@ entry:
     // to the host harness before this returns.
     mov x0, #-1
     mov x1, #0
+#ifdef WINDROID_REAL_NTDLL_GATE
+    movz x8, #0xFFFF
+#else
     mov w8, #18
+#endif
     adrp x16, __imp_NtTerminateProcess
     ldr x16, [x16, :lo12:__imp_NtTerminateProcess]
     blr x16
@@ -123,12 +142,23 @@ fail_close:
     mov w1, #0xE3
     b fail_exit
 fail_exit:
+#ifdef WINDROID_REAL_NTDLL_GATE
+    // A failed real-stub call must not try to terminate through the same gate
+    // again (a failed gate would loop forever). Return a distinct exit code to
+    // the host harness instead. Success never reaches here because
+    // NtTerminateProcess longjmps back to the harness in the SIGSYS handler.
+    mov x0, x1
+    add sp, sp, #0x100
+    ldp x29, x30, [sp], #16
+    ret
+#else
     mov x0, #-1
     mov w8, #18
     adrp x16, __imp_NtTerminateProcess
     ldr x16, [x16, :lo12:__imp_NtTerminateProcess]
     blr x16
 1:  b 1b
+#endif
 
     .section .rdata,"dr"
     .p2align 3

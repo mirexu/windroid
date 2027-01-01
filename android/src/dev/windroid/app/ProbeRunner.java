@@ -17,21 +17,27 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs three packaged native probe executables as child processes of the app and
+ * Runs four packaged native probe executables as child processes of the app and
  * captures their stdout:
  *
- *   stage 1/3  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
+ *   stage 1/4  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
  *                          ucontext -> TrapFrame (the bare trap path).
- *   stage 2/3  wnkernel  - the real in-process NtKernel driven through that same
+ *   stage 2/4  wnkernel  - the real in-process NtKernel driven through that same
  *                          path: PE-derived NT service numbers, virtual memory,
  *                          manual-reset events, sections, files and NtClose.
- *   stage 3/3  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
+ *   stage 3/4  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
  *                          its IAT against synthetic ntdll.dll and enters the
  *                          PE entry point; the guest's own imported-service
  *                          calls reach NtKernel through the SIGSYS path.
+ *   stage 4/4  wnrealntdll - optional: if the user placed ntdll.dll in the app's
+ *                          files directory, parses it, rewrites its syscall
+ *                          stubs in memory to the gate shape, binds services by
+ *                          export name and runs the self-made hello_real PE on
+ *                          the real image's SSNs. No Microsoft binary is shipped.
  *
  * The executables are stored in the APK's native library directory as
- * libwnprobe_exec.so, libwnkernel_exec.so and libwnpe_exec.so so that Android
+ * libwnprobe_exec.so, libwnkernel_exec.so, libwnpe_exec.so and
+ * libwnrealntdll_exec.so so that Android
  * extracts them as executable files (app data directories are W^X-protected
  * since Android 10).
  */
@@ -45,12 +51,14 @@ final class ProbeRunner {
             "libwnprobe_exec.so",
             "libwnkernel_exec.so",
             "libwnpe_exec.so",
+            "libwnrealntdll_exec.so",
     };
 
     private static final String[] STAGE_TITLES = {
-            "stage 1/3: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
-            "stage 2/3: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
-            "stage 3/3: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
+            "stage 1/4: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
+            "stage 2/4: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+            "stage 3/4: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
+            "stage 4/4: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run",
     };
 
     static final class Result {
@@ -81,7 +89,9 @@ final class ProbeRunner {
         result.exitCode = 0;
 
         for (int i = 0; i < EXECUTABLES.length; i++) {
-            final Stage stage = runStage(context, EXECUTABLES[i]);
+            final Stage stage = i == 3
+                    ? runStage(context, EXECUTABLES[i], new File(context.getFilesDir(), "ntdll.dll").getAbsolutePath())
+                    : runStage(context, EXECUTABLES[i]);
             log.append("==== ").append(STAGE_TITLES[i]).append(" ====\n");
             log.append(stage.output);
             if (!stage.output.endsWith("\n")) {
@@ -116,11 +126,15 @@ final class ProbeRunner {
         return result;
     }
 
-    private static Stage runStage(Context context, String exeName) {
+    private static Stage runStage(Context context, String exeName, String... extraArgs) {
         final Stage stage = new Stage();
         final StringBuilder log = new StringBuilder();
         final File exe = new File(context.getApplicationInfo().nativeLibraryDir, exeName);
-        log.append("$ ").append(exe.getAbsolutePath()).append(" --app-domain\n");
+        log.append("$ ").append(exe.getAbsolutePath()).append(" --app-domain");
+        for (String arg : extraArgs) {
+            log.append(' ').append(arg);
+        }
+        log.append('\n');
         Log.i(TAG, "runner: exe=" + exe.getAbsolutePath() + " exists=" + exe.exists()
                 + " canExecute=" + exe.canExecute());
 
@@ -133,7 +147,11 @@ final class ProbeRunner {
             // syscalls, because an app process inherits the zygote seccomp
             // filter. Inside the probe the SIGSYS handler is installed before
             // any trapped syscall is made.
-            ProcessBuilder builder = new ProcessBuilder(exe.getAbsolutePath(), "--app-domain");
+            String[] command = new String[2 + extraArgs.length];
+            command[0] = exe.getAbsolutePath();
+            command[1] = "--app-domain";
+            System.arraycopy(extraArgs, 0, command, 2, extraArgs.length);
+            ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(true);
             builder.directory(context.getFilesDir());
             process = builder.start();
@@ -183,8 +201,10 @@ final class ProbeRunner {
                 stage.failures++;
             }
         }
-        stage.passed = stage.exitCode == 0 && stage.checks > 0 && stage.failures == 0
-                && stage.output.contains("ALL PASS") && !stage.output.contains("FAILED (");
+        final boolean skipped = stage.exitCode == 0 && stage.checks == 0 && stage.failures == 0
+                && stage.output.contains("SKIP (");
+        stage.passed = skipped || (stage.exitCode == 0 && stage.checks > 0 && stage.failures == 0
+                && stage.output.contains("ALL PASS") && !stage.output.contains("FAILED ("));
         return stage;
     }
 

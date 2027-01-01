@@ -1,4 +1,4 @@
-# WinDroid 原生主机探针 `wnprobe`、`wnkernel`、`wnpe` 与便携扫描器 `wrealinspect`（`host/`）
+# WinDroid 原生主机探针 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll` 与便携扫描器 `wrealinspect`（`host/`）
 
 `wnprobe` 是第一个 **AArch64 Linux / Android arm64-v8a 用户态程序**，用来在真实内核上端到端验证 WinDroid 的 guest 系统调用路径：
 
@@ -12,13 +12,50 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
   → 记录“已越过 SVC”的标记 0x5A，确认返回地址正是 SVC 之后
 ```
 
-宿主目录包含三个探针的源码。根 `CMakeLists.txt` 通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
+宿主目录包含四个探针的源码。根 `CMakeLists.txt` 通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
 
 `wnkernel` 是第二个原生探针（v0.2.0 新增）：它**不 fork**，在同一个 AArch64 Linux / Android arm64-v8a 进程内自行安装 SIGSYS 处理器与 seccomp 过滤器，然后通过同一条 `svc → SECCOMP_RET_TRAP → SIGSYS` 链路驱动**真实 `NtKernel`**（`windroid_core` 的 26 个按名字注册的处理器），而不是 `wnprobe` 里的测试桩。详见下文 [§0](#0-wnkernel经真实-sigsys-链路驱动-ntkernel)。
 
 `wnpe` 是第三个原生探针（v0.3.0 新增）：它加载并进入一个**自制的 ARM64 PE32+ 可执行文件 `hello.exe`**——`PeExecutable` 解析并映射 PE 镜像（RX `MEM_IMAGE` 分配）、合成 `ntdll.dll` 导出桩按名字绑定 `NtKernel` 服务、`resolve_imports` 修复 4 个 IAT 槽位、把可执行镜像写入 `AddressSpace`、安装 SIGSYS/SIGSEGV/SIGILL/SIGBUS/SIGABRT 处理器后跳入 PE 入口点；guest 内部的导入调用（`NtCreateFile` → `NtWriteFile` → `NtClose` → `NtTerminateProcess`）全部经同一条 `svc → seccomp → SIGSYS` 链路回到 `NtKernel`，最终写出 `C:\windroid-hello.txt`。详见下文 [§0b](#0b-wnpe加载并进入自制-arm64-pe32-helloexe)。
 
-> **当前状态（2027-01-01）**：本开发机是 Windows x64，不能直接运行 aarch64 ELF；三个探针的运行时行为均**已在真机 App 域实测通过**：GitHub Actions `ubuntu-24.04-arm`（Linux glibc）原生构建并运行 `wnprobe`、`wnkernel` 与 `wnpe`；真机 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 上 `wnprobe` 以 `adb shell`（shell 域，14/14）和 **Android 探针 APK `dev.windroid.app`（普通 App 进程域）** 运行（v0.3.0 中三个探针合计 **47/47 `[PASS]`**、退出码 0：14 项链路 + 20 项内核 + 13 项 PE 执行）。App 域由 `--app-domain` 模式运行（App 进程继承的 zygote seccomp 策略会 trap Linux syscall 18，见 [§2](#2-探针调用矩阵与-14-项检查) 与 [§3.4](#34-android-真机运行shell-域与-app-域已验证)）；原始报告与截图见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt) 与 [`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。APK 中的三个原生探针均以 16 KiB 对齐链接（`-Wl,-z,max-page-size=16384`），APK 构建/签名/安装说明见 [`android/README.md`](../android/README.md)。本机仍验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 `wrealinspect` 已构建并用于真实镜像扫描，arm64 探针在 MSVC 根构建中被干净跳过；ELF / 反汇编检查。**2027-01-01 新增**：便携工具 `wrealinspect` 已对用户本机提供的真实 Windows 11 ARM64 build 26300.9457 镜像（`ntdll`/`win32u`/`kernel32`/`KernelBase`/`cmd.exe`，二进制不入库）完成只读结构扫描；详见 [§0c](#0c-wrealinspect真实-windows-arm64-镜像结构扫描) 与 [真实镜像验证](../docs/research/real-windows-images.md)。
+`wnrealntdll` 是第四个原生探针（v0.4.0 新增）：它在同一进程内加载**用户自备的真实 Windows 11 ARM64 `ntdll.dll`**（`ntdll` 路径作为参数，默认 `/data/local/tmp/ntdll.dll`；无文件时输出 `SKIP` 并以 0 退出），把内存镜像中 979 个 16 字节 `svc #imm; ret` 槽改写为 `movz x8,#18; svc #ssn; ret` 门控桩（489 个唯一 SSN，`Nt*`/`Zw*` 别名共享槽位），按名字绑定 26 个 NT 服务，再映射并进入自制 `hello_real.exe`（`-DWINDROID_REAL_NTDLL` 构建，导入真实 `ntdll.dll` 的 4 个函数），由 guest 经真实、已改写的 `ntdll` 桩以 SSN `0x55/0x8/0xf/0x2c` 驱动 `NtKernel`。详见 [§0d](#0d-wnrealntdll真实-ntdlldll-的内存门控改写与-hello_realexe-执行) 与 [ADR-0006](../docs/adr/0006-gate-stub-rewrite.md)。
+
+> **当前状态（2027-01-01）**：本开发机是 Windows x64，不能直接运行 aarch64 ELF；四个探针的运行时行为均**已在真机 App 域实测通过**：GitHub Actions `ubuntu-24.04-arm`（Linux glibc）原生构建并运行 `wnprobe`、`wnkernel`、`wnpe` 与 `wnrealntdll`（CI 无微软样本时 `wnrealntdll` 干净 SKIP）；真机 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 上 `wnprobe` 以 `adb shell`（shell 域，14/14）和 **Android 探针 APK `dev.windroid.app`（普通 App 进程域）** 运行（v0.4.0 中四个探针合计 **65/65 `[PASS]`**、退出码 0：14 项链路 + 20 项内核 + 13 项 PE 执行 + 18 项真实 `ntdll.dll` 加载/门控调用；历史 v0.3.0 为 47/47）。App 域由 `--app-domain` 模式运行（App 进程继承的 zygote seccomp 策略会 trap Linux syscall 18，见 [§2](#2-探针调用矩阵与-14-项检查) 与 [§3.4](#34-android-真机运行shell-域与-app-域已验证)）；v0.4.0 原始报告见 [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)，v0.3.0 历史报告与截图见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt) 与 [`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。APK 中的四个原生探针均以 16 KiB 对齐链接（`-Wl,-z,max-page-size=16384`），APK 构建/签名/安装说明见 [`android/README.md`](../android/README.md)。本机仍验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 `wrealinspect` 已构建并用于真实镜像扫描，arm64 探针在 MSVC 根构建中被干净跳过；ELF / 反汇编检查。便携工具 `wrealinspect` 已对用户本机提供的真实 Windows 11 ARM64 build 26300.9457 镜像（`ntdll`/`win32u`/`kernel32`/`KernelBase`/`cmd.exe`，二进制不入库）完成只读结构扫描；详见 [§0c](#0c-wrealinspect真实-windows-arm64-镜像结构扫描) 与 [真实镜像验证](../docs/research/real-windows-images.md)。
+
+---
+
+## 0d. `wnrealntdll`：真实 `ntdll.dll` 的内存门控改写与 `hello_real.exe` 执行
+
+### 0d.1 目的
+
+`wnpe` 的门控依赖合成桩或 guest 自行设置 `x8=18`，而真实 `ntdll.dll` 的 `svc #imm; ret` 桩不设置 `x8`（见 [真实镜像验证 §4](../docs/research/real-windows-images.md)）。`wnrealntdll` 验证一条受控的桥接路径：**磁盘上的微软二进制保持不变，进程内只改内存副本**，把服务槽改写为自己的门控桩后交给自制 guest 执行。
+
+### 0d.2 执行流程
+
+1. （可选，仅 App 域）`ProbeRunner` 传入 `files/ntdll.dll`；找不到文件时打印 `SKIP (real ntdll.dll not supplied)` 并退出 0。探针不下载、不内嵌任何微软二进制，APK/CI/仓库也都不包含它。
+2. `PeImage` + `PeExecutable` 解析并布局真实 `ntdll.dll`（兼容 DLL 零入口点与真实镜像的 `SizeOfHeaders`/节区），`scan_service_stubs` 校验全部服务桩严格为 16 字节对齐的 `svc #imm16; ret; 零填充`。
+3. 从真实导出表按名字绑定 `NtKernel` 的 26 个已实现服务（真实 SSN，如 `NtCreateFile=0x55`、`NtWriteFile=0x8`、`NtClose=0xf`、`NtTerminateProcess=0x2c`）。
+4. `apply_gate_rewrites` 在可写内存副本上改写门控桩。实测 `requested=979 patched=979 skipped=0`；`Nt*`/`Zw*` 别名共享同一 RVA 与 SSN，同一轮中重复遇到同 RVA/同 SSN 且槽位已改写时按已处理计数；同一 RVA 出现不同 SSN 则拒绝。追加调用幂等。
+5. 将改写后的真实 `ntdll.dll` 以 RX `MEM_IMAGE` 映射到 `0x180000000` 并登记 `AddressSpace`；加载自制 `hello_real.exe`（`-DWINDROID_REAL_NTDLL`，导入真实 `ntdll` 的 `NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess`），按名字解析真实 `ntdll` 导出地址、修复 4 个 IAT 槽，映射到 `0x140001000`。
+6. 在当前进程安装 SIGSYS/SIGSEGV/SIGILL/SIGBUS/SIGABRT 处理器、备用信号栈与只 TRAP Linux syscall 18 的 seccomp 过滤器后进入 guest；guest 的 4 次导入调用落在真实、已改写的 `ntdll` 桩上，经 `x8=18` 触发 SIGSYS，由 `NtKernel` 按真实 SSN 应答，写出并读回 `C:\windroid-hello.txt`（33 字节）。
+
+### 0d.3 构建与运行
+
+`host/CMakeLists.txt` 目标 `wnrealntdll` 编译 `host/src/wnrealntdll.cpp`、`host/src/seccomp_filter.cpp`、`host/src/ucontext_bridge.cpp` 并链接 `windroid_core`，同样使用 PIE 与 `-Wl,-z,max-page-size=16384`。`android/build_apk.sh` 已将其打包为 `lib/arm64-v8a/libwnrealntdll_exec.so`。本地 MSVC 主机构建不构建 arm64 host 目标；用 Android NDK 交叉编译或 GitHub Actions `ubuntu-24.04-arm` 构建。
+
+```sh
+# Linux arm64 宿主（CI 同款）：无样本时退出 0 并 SKIP
+cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
+cmake --build build-linux-arm64 --target wnrealntdll --parallel
+./build-linux-arm64/host/wnrealntdll /path/to/user-owned/ntdll.dll
+```
+
+真机 App 域通过 `dev.windroid.app` v0.4.0 启动：需用户自行把本机合法持有的真实 `ntdll.dll` 放入 App 私有目录 `files/ntdll.dll`（见 [`android/README.md`](../android/README.md)）。2027-01-01 HONOR BKQ-AN00（Android 17 / API 37）结果：stage 4 18/18 通过，四阶段合计 `result=PASS checks=65 failures=0 exit=0 elapsedMs=1122`；原始报告 [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)。
+
+### 0d.4 调试记录与边界
+
+- 首轮真机 stage 4 失败于 `gate rewrite: requested=979 patched=489 skipped=490`：`Nt*`/`Zw*` 别名共享槽位，第一遍改写后第二遍把它们当作“非 `svc` 槽”跳过。`src/gate_stub.cpp` 修正为同轮内按“同 RVA + 同 SSN + 槽位已是该 SSN 的 16 字节门控桩”计为已改写，冲突 SSN 仍拒绝；`tests/test_gate_stub.cpp` 增加别名与冲突覆盖，115→127 项单测通过。
+- 边界（详见 [ADR-0006](../docs/adr/0006-gate-stub-rewrite.md)）：只改写 `ntdll.dll` 的 16 字节 `svc; ret; 零填充` 服务槽；不改写 `win32u.dll` 的 1499 个服务桩，不实现 API Set、PEB/TEB、`KUSER_SHARED_DATA`、重定位、完整导入/加载器或 Win32 子系统；自制 `hello_real.exe` 的 `_start` 在调用导入前预置 `x8=0xFFFF`，以实际证明门控由改写后的真实 `ntdll` 桩提供而非 guest 配合；未绑定的门控服务会进入 SIGSYS 并返回 `STATUS_NOT_IMPLEMENTED`，不是透明透传；真实 Windows 程序/系统进程尚未运行。
 
 ---
 
@@ -99,10 +136,10 @@ wrealinspect <pe-file> [--list]      # --list 逐个列出带名字的服务桩�
 
 ### 0.4 边界与未完成事项（如实声明）
 
-- **不运行真实 Windows 程序**：服务绑定来自合成 PE 镜像；`AddressSpace` 是纯记账模型，guest 指针由处理器直接读写，尚无故障安全的用户内存拷贝、真实物理后备或映射权限执行；文件与区段后端只在内存中；没有 PEB/TEB、加载器、线程/进程创建。
+- **不运行真实 Windows 程序**：`wnkernel`/`wnpe` 的服务绑定来自合成 PE 镜像；v0.4.0 的 `wnrealntdll` 已加载用户自备的真实 `ntdll.dll` 并在内存中改写其 979 个门控槽、执行自制 `hello_real.exe`（见 §0d），但这不是完整 Windows 加载器/子系统；`AddressSpace` 仍是记账模型，guest 指针由处理器直接读写，尚无故障安全的用户内存拷贝、真实物理后备或映射权限执行；文件与区段后端只在内存中；没有 PEB/TEB、加载器、线程/进程创建。
 - 这是真机 **App 进程内**的探针：它在同一个可调试应用的进程里运行，尚未做成独立 `libwindroid-host.so`/JNI/会话守护，也未验证不可调试发布包、多进程或其它 OEM/Android 版本。
 - 处理器对扩展参数的 `sp` 偏移由 `NtKernel` 的 `extended_argument_reader` 约定（WinDroid 自己的 trap ABI），与真实 Windows ARM64 `ntdll` 系统调用桩的栈布局是否一致仍需用真实 `ntdll.dll` 映像验证（见 §6）。
-- 构建 / 运行：`host/CMakeLists.txt` 的 `wnkernel` 目标（`src/wnkernel.cpp`、`src/seccomp_filter.cpp`、`src/ucontext_bridge.cpp`，链接 `windroid_core`，包含 `host/src` 与 `../tests`，同样 `-fPIE -pie -Wl,-z,max-page-size=16384`）。NDK 构建：`bash android/build_apk.sh` 同时产出 `libwnprobe_exec.so` 与 `libwnkernel_exec.so`；Linux arm64 原生：
+- 构建 / 运行：`host/CMakeLists.txt` 的 `wnkernel` 目标（`src/wnkernel.cpp`、`src/seccomp_filter.cpp`、`src/ucontext_bridge.cpp`，链接 `windroid_core`，包含 `host/src` 与 `../tests`，同样 `-fPIE -pie -Wl,-z,max-page-size=16384`）。NDK 构建：`bash android/build_apk.sh` 同时产出 `libwnprobe_exec.so`、`libwnkernel_exec.so`、`libwnpe_exec.so` 与 `libwnrealntdll_exec.so`；Linux arm64 原生：
 
 ```bash
 cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
@@ -130,7 +167,7 @@ cmake --build build-linux-arm64 --target wnprobe wnkernel --parallel
 | `src/pe_loader.cpp`、`include/windroid/pe_loader.hpp` | PE32+ 加载器：`PeExecutable` 解析 DOS/COFF/可选头/节表/导入表，`layout`/`layout_section` 布局与节 RVA 映射关系，`resolve_imports` 按名字/序号解析并写 IAT，`has_relocations`。 |
 | `tools/guest-hello/` | 自制 guest：`hello.S`（入口 + 四个 IAT 导入调用包装，每次调用前置 `w8=18`）、`ntdll.def`（4 个导出）、`build_hello_pe.sh`（GNU `as` + `ld.lld` + 嵌入脚本），生成 `tools/guest-hello/build/hello.exe` 与 `tests/hello_pe_fixture.hpp`。 |
 | `host/README.md` | 本文件（设计、内核依据、构建证据、CI、未验证项）。 |
-| `android/` | Android 探针 APK 工程（`dev.windroid.app` v0.3.0）：`build_apk.sh` 免 Gradle 构建、`ProbeRunner`/`MainActivity`（App 启动即在应用进程内依次运行内置的 `libwnprobe_exec.so --app-domain`、`libwnkernel_exec.so --app-domain` 与 `libwnpe_exec.so --app-domain`）、16 KiB 对齐与 CI 工作流；见 [`android/README.md`](../android/README.md)。 |
+| `android/` | Android 探针 APK 工程（`dev.windroid.app` v0.4.0）：`build_apk.sh` 免 Gradle 构建、`ProbeRunner`/`MainActivity`（App 启动即在应用进程内依次运行内置的 `libwnprobe_exec.so --app-domain`、`libwnkernel_exec.so --app-domain`、`libwnpe_exec.so --app-domain` 与可选的 `libwnrealntdll_exec.so --app-domain`；后者读取 App 私有 `files/ntdll.dll`，缺失时干净 SKIP）、16 KiB 对齐与 CI 工作流；见 [`android/README.md`](../android/README.md)。 |
 
 ---
 
@@ -228,7 +265,7 @@ $ndk   = "$sdk\ndk\27.2.12479018"
 
 ### 3.2 Linux aarch64（原生构建；CI 已验证运行）
 
-`host/CMakeLists.txt` 同时接受 **Linux aarch64/arm64**（glibc）原生构建；`ucontext_bridge.cpp` 的 glibc 分支直接读写 `ucontext_t::uc_mcontext`（`struct sigcontext` 的 `regs[31]`、`sp`、`pc`、`pstate`）。在 arm64 Linux 机器/runner 上（CI 的三个探针都运行）：
+`host/CMakeLists.txt` 同时接受 **Linux aarch64/arm64**（glibc）原生构建；`ucontext_bridge.cpp` 的 glibc 分支直接读写 `ucontext_t::uc_mcontext`（`struct sigcontext` 的 `regs[31]`、`sp`、`pc`、`pstate`）。在 arm64 Linux 机器/runner 上（CI 的四个探针都运行或干净跳过）：
 
 ```bash
 cmake -S . -B build-linux-arm64 -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
@@ -267,6 +304,8 @@ $cmake = 'C:\Users\Administrator\AppData\Local\Android\Sdk\cmake\3.22.1\bin\cmak
 **（c）v0.2.0 普通 App 进程域（`wnprobe` + `wnkernel` 串联）**：2027-01-01 10:34:34 全新安装后的实测：**`result=PASS checks=34 failures=0 exit=0 elapsedMs=222`**；stage 1 `wnprobe` 为 `ALL PASS (14 checks)`，stage 2 `wnkernel` 为 `ALL PASS (20 checks)`。`wnkernel` 日志显示 `[INFO] host page size=4096, trapping Linux syscall nr=18 via seccomp SIGSYS`、`[INFO] installed in-process seccomp filter: TRAP only Linux syscall nr=18`，最终 `[PASS] all 21 guest svc instructions trapped, dispatched and resumed after svc+4` 与 `[PASS] SIGSYS handler ran on the 64 KiB alternate signal stack for all invocations`。合并报告见 [`docs/evidence/app-domain-winkernel-honor-bkq-an00.txt`](../docs/evidence/app-domain-winkernel-honor-bkq-an00.txt)（66 行），截图见 [`docs/evidence/app-domain-winkernel-honor-bkq-an00.png`](../docs/evidence/app-domain-winkernel-honor-bkq-an00.png)；APK 6,525,562 字节、SHA-256 `e9b90f1c40e9f94f32dae16083094e6e540bf7ba4f4417c18e9cfdea0360340e`，两个 `.so` 的 PT_LOAD `Align` 均为 `0x4000`（`llvm-readelf -l`）。
 
 **（d）v0.3.0 普通 App 进程域（`wnprobe` + `wnkernel` + `wnpe` 串联，PE 执行）**：2027-01-01 10:58 在 HONOR BKQ-AN00（Android 17 / API 37，4 KiB 页）上全新重建并安装：**`result=PASS checks=47 failures=0 exit=0 elapsedMs=317`**，stage 1 `wnprobe` 14/14、stage 2 `wnkernel` 20/20、stage 3 `wnpe` 13/13。`wnpe` 关键日志：`[INFO] host page size=4096, Linux trap nr=18 (seccomp SIGSYS)`；绑定 `NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess` by name from synthetic `ntdll.dll` exports；`entering hello.exe at 0x140001000 (image base 0x140000000), ntdll base 0x180000000`；`guest terminated via NtTerminateProcess (returned=0x0, invocations=4, events=4)`；事件依次 `ssn=0x69 result=0`、`ssn=0x6d result=0`、`ssn=0x6b result=0`、`ssn=0x6c result=0`；`kernel termination=1 exit_status=0x00000000`；`ALL PASS (13 checks)`，其中最后一项确认 `C:\windroid-hello.txt` 含 guest 写入的 33 字节消息。合并报告见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt)（91 行），截图见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)；APK 11,547,333 字节、SHA-256 `290c51c13d2b316cc23c2009f27d7a599e51c06804935416d4ddd2de11335c5c`，三个 `.so` 的 PT_LOAD `Align` 均为 `0x4000`，NDK 构建 0 warning。调试记录：首轮真机运行 stage 3 失败于 `NtCreateFile → 0xC0000033`（`STATUS_OBJECT_NAME_INVALID`），原因是 `hello.S` 的 `//` 注释以反斜杠结尾触发 C 预处理器行拼接，吞掉了路径字符串的 `C:\windroid` 部分；修正注释并重建 `hello.exe`/fixture 后通过。
+
+**（e）v0.4.0 普通 App 进程域（`wnprobe` + `wnkernel` + `wnpe` + 可选 `wnrealntdll`，真实 `ntdll.dll` 内存门控改写与 `hello_real.exe` 执行）**：2027-01-01 11:28 在 HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）上实测：**`result=PASS checks=65 failures=0 exit=0 elapsedMs=1122`**，stage 1 `wnprobe` 14/14、stage 2 `wnkernel` 20/20、stage 3 `wnpe` 13/13、stage 4 `wnrealntdll` 18/18。第四阶段的真实 `ntdll.dll` 由用户本机提供（Windows 11 ARM64 build 26300.9457，`ntdll.dll` 4,359,168 字节，SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`，放于 App 私有目录 `files/ntdll.dll`，不入库、不入 APK）；APK 16,794,391 字节（SHA-256 `78716d6f024d351c119d1a5aedf84350d27f8180d48799f8958516df20cc4d84`，`versionCode 4` / `0.4.0`，四个 `lib*_exec.so` 的 ELF PT_LOAD `Align` 均为 `0x4000`；NDK 构建 0 warning）。关键日志：`ntdll.zip=4359168`、`ntdll layout: SizeOfImage=0x437000, SizeOfHeaders=0x600, sections=18`；导出扫描 `exports=2509, service_slots=979, unique_ssn=489, svc_range=0x0..0x1e8`；按名字绑定 `NtCreateFile(0x55)`、`NtWriteFile(0x8)`、`NtClose(0xf)`、`NtTerminateProcess(0x2c)` 等 26 个服务；`gate rewrite: requested=979 patched=979 skipped=0`（`Nt*`/`Zw*` 别名共享槽位，489 个唯一 SSN）；映射真实 `ntdll` 于 `0x180000000`（`AddressSpace` RX `MEM_IMAGE`），进入 `hello_real.exe` 于 `0x140001000`（`x8=0xffff` 预置证明门控来自真实桩）；事件 `ssn=0x55/0x8/0xf/0x2c` 全部 `STATUS_SUCCESS`，4 次陷阱在 64 KiB 备用信号栈上恢复；`C:\windroid-hello.txt` 含 33 字节消息。原始报告见 [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)；本轮未保存界面截图（设备锁屏导致 `screencap` 仅得到黑屏/锁屏画面，已移除无关 PNG，以文本报告为准）。首轮真机 stage 4 曾失败于 `requested=979 patched=489 skipped=490`：`Nt*`/`Zw*` 别名共享槽位被第二遍当作非 `svc` 槽跳过；`gate_stub.cpp` 改为同轮内按“同 RVA + 同 SSN + 槽位已是该 SSN 的 16 字节门控桩”计为已改写，冲突仍拒绝，单测增至 127 项后真机 18/18、四阶段 65/65。
 
 **应用域与 shell 域的关键差异**：App 进程由 zygote fork，继承系统已有的 seccomp 过滤器；在 HONOR Android 17 上，没有自装 SIGSYS 处理器的父进程执行 raw `svc #0` + x8=18 时被内核以 `SECCOMP_RET_TRAP` 终止（SIGSYS，Java `Process.waitFor` 得到 `exit=159`），所以 `--app-domain` 跳过父进程的 x8=18 隔离探测（见 §2）。这证明 app 域上「我们自己的过滤器 + 继承的过滤器」嵌套生效：探针 BPF 对 x8=18 的 TRAP 在子进程安装 SIGSYS 处理器后正常可接管；其余系统调用（x8=172/64 等）仍被继承策略放行。其它 Android 版本/OEM 的继承策略可能不同，见 §6。
 
@@ -426,7 +465,8 @@ host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用
 | **实际运行 `wnkernel`（Linux arm64）** | **通过**：CI `ubuntu-24.04-arm` job 原生构建并运行 `host/wnkernel`，退出码 0，20 项检查通过 | Actions `ci.yml` 日志 |
 | **实际运行 `wnprobe` + `wnkernel`（HONOR 真机 App 域，v0.2.0）** | **通过**：探针 APK `dev.windroid.app` v0.2.0，2027-01-01 10:34:34，`result=PASS checks=34 failures=0 exit=0 elapsedMs=222`（14 + 20） | [`docs/evidence/app-domain-winkernel-honor-bkq-an00.txt`](../docs/evidence/app-domain-winkernel-honor-bkq-an00.txt)、[`.png`](../docs/evidence/app-domain-winkernel-honor-bkq-an00.png) |
 | **实际运行 `wnprobe` + `wnkernel` + `wnpe`（HONOR 真机 App 域，v0.3.0）** | **通过**：探针 APK `dev.windroid.app` v0.3.0，2027-01-01 10:58，`result=PASS checks=47 failures=0 exit=0 elapsedMs=317`（14 + 20 + 13）；自制 ARM64 PE32+ `hello.exe` 经加载器进入并写出 `C:\windroid-hello.txt`（33 字节） | [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt)、[`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png) |
-| Android 探针 APK（16 KiB 对齐） | 构建、签名、安装、`zipalign -c -P 16 4` 与两个库的 ELF PT_LOAD `Align 0x4000` 均通过；全新安装后 HONOR 兼容性警告消失 | `android/build/WinDroid-probe-debug.apk`、§3.4 |
+| **实际运行 `wnrealntdll`（HONOR 真机 App 域，v0.4.0，真实 `ntdll.dll`）** | **通过**：探针 APK `dev.windroid.app` v0.4.0，2027-01-01 11:28，`result=PASS checks=65 failures=0 exit=0 elapsedMs=1122`（14 + 20 + 13 + 18）；真实 `ntdll.dll`（SHA-256 `60ef5616…`）979/979 服务槽内存门控改写，`hello_real.exe` 经真实门控桩以 SSN `0x55/0x8/0xf/0x2c` 写出并读回 `C:\windroid-hello.txt` | [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt) |
+| Android 探针 APK（16 KiB 对齐） | 构建、签名、安装、`zipalign -c -P 16 4` 与四个库的 ELF PT_LOAD `Align 0x4000` 均通过；全新安装后 HONOR 兼容性警告消失 | `android/build/WinDroid-probe-debug.apk`、§3.4 |
 
 复现命令见 §3.1 / §3.3 / §3.4；本机 `build-host-ndk/`、`build-host-msvc/` 与 `android/build/` 均被 `.gitignore` 忽略，不进入版本库。
 
@@ -446,14 +486,14 @@ host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用
 6. **`si_errno == 0` 依赖**：过滤器使用 `SECCOMP_RET_TRAP`（data=0），`force_sig_seccomp(..., reason=0, ...)` 把 `si_errno` 设为 `reason=0`（源码见 §4.3）。若未来改成带 data 的 `SECCOMP_RET_TRAP`，检查需同步调整。
 7. **`--target` 为 Android API 29 的 bionic 语义**（如 `SIGSTKSZ` 差异被静态 64 KiB 数组规避）；NDK 版本固定 r27.2。链接选项 `-Wl,-z,max-page-size=16384` 是 Android 15+ 16 KiB 页对齐的硬要求（HONOR Android 17 实测会弹兼容性警告）。
 8. **检查 14 的“负 errno”范围**按 Linux `MAX_ERRNO=4095` 设定（`[-4095, -1]`）。
-9. **`wnkernel` 与 `wnpe` 的验证边界**：`wnkernel` 证明真实 `NtKernel` 的 13 个服务能在普通 App 进程内经 SIGSYS 帧正确应答（HONOR Android 17 / API 37，`--app-domain`，20/20；Linux arm64 CI run `53077173778` 同样 `ALL PASS (20 checks)`，退出码 0），但服务绑定用的是合成 PE，不是微软 `ntdll.dll`。`wnpe` 证明加载器（`PeExecutable::parse/layout`、`resolve_imports`）与进入点执行能在真机上跑通自制 ARM64 PE32+ `hello.exe` 并经 4 个合成 `ntdll.dll` 导出桩回调 `NtKernel`（`--app-domain`，13/13，2027-01-01 10:58，v0.3.0），**但仍未运行真实 Windows 二进制**：`hello.exe` 是项目自制的最小 guest（2048 字节，无重定位/PEB/TEB/`KUSER_SHARED_DATA`），合成 `ntdll.dll` 的每个导出只是 `svc #ssn; ret`，需要 guest 自行在调用前设置 `w8=18`（真实 `ntdll` 不这样）；`AddressSpace`、区段、文件仍是内存记账模型，guest 指针直接读写、无故障安全的用户内存访问；`NtTerminateProcess` 只置位终止标志；尚无真实加载器、线程创建、Win32 子系统或真实 Windows 程序运行。用户提供的 Windows 11 ARM64 镜像中的原版 `ntdll.dll` 等系统二进制已完成**只读结构扫描与加载器解析校准**（`wrealinspect`，单一样本 build 26300.9457，见 [真实镜像验证](../docs/research/real-windows-images.md)）：真实 `ntdll` 有 979 个 `svc #imm; ret` 服务桩（489 个唯一 SSN）、`win32u` 有 1499 个（SSN 区间与 ntdll 不重叠），全部 16 字节对齐。但扫描不改变上面的执行边界：真实 Windows 程序路径尚未验证，而且真实桩不写 `x8`，当前依赖 `x8=18` 的 seccomp 门控不能直接接管原版 `ntdll`，需新的拦截设计。探针检查项是项目自检，不能替代对 Windows 行为的兼容性验证。
+9. **`wnkernel`、`wnpe` 与 `wnrealntdll` 的验证边界**：`wnkernel` 证明真实 `NtKernel` 的 13 个服务能在普通 App 进程内经 SIGSYS 帧正确应答（HONOR Android 17 / API 37，`--app-domain`，20/20；Linux arm64 CI run `53077173778` 同样 `ALL PASS (20 checks)`，退出码 0），但服务绑定用的是合成 PE。`wnpe` 证明加载器（`PeExecutable::parse/layout`、`resolve_imports`）与进入点执行能在真机上跑通自制 ARM64 PE32+ `hello.exe` 并经 4 个合成 `ntdll.dll` 导出桩回调 `NtKernel`（`--app-domain`，13/13，2027-01-01 10:58，v0.3.0）。用户提供的 Windows 11 ARM64 镜像中的原版 `ntdll.dll` 等系统二进制已完成结构扫描与加载器解析校准（`wrealinspect`，单一样本 build 26300.9457，见 [真实镜像验证](../docs/research/real-windows-images.md)）：真实 `ntdll` 有 979 个 `svc #imm; ret` 服务桩（489 个唯一 SSN）、`win32u` 有 1499 个（SSN 区间与 ntdll 不重叠），全部 16 字节对齐。**v0.4.0（2027-01-01 11:28，`wnrealntdll`，真机 App 域 18/18）进一步在进程内加载真实 `ntdll.dll`、把 979/979 服务槽改写成 `movz x8,#18; svc #ssn; ret` 门控桩（489 唯一 SSN，`Nt*`/`Zw*` 别名共享槽位），按名字绑定 26 个服务，并运行自制 `hello_real.exe`（导入真实 `ntdll` 的 4 个函数；guest 调用前故意设置 `x8=0xffff` 以证明门控来自改写后的真实桩），经真实 SSN `0x55/0x8/0xf/0x2c` 驱动 `NtKernel` 写出并读回 `C:\windroid-hello.txt`；四阶段合计 65/65 `[PASS]`，退出码 0（[报告](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)、[ADR-0006](../docs/adr/0006-gate-stub-rewrite.md)）。**但仍未运行真实 Windows 二进制/程序**：`hello_real.exe` 是项目自制的最小 guest（无重定位/PEB/TEB/`KUSER_SHARED_DATA`），`win32u.dll` 的 1499 个服务桩不改写、API Set/完整加载器/Win32 子系统/线程创建未实现，未绑定的门控服务会返回 `STATUS_NOT_IMPLEMENTED` 而非透明透传；`AddressSpace`、区段、文件仍是内存记账模型，guest 指针直接读写、无故障安全的用户内存访问；`NtTerminateProcess` 只置位终止标志；仓库/APK/CI 均不包含微软二进制（用户自备）。探针检查项是项目自检，不能替代对 Windows 行为的兼容性验证。
 10. **`wnkernel` 的扩展参数 ABI**：`NtCreateFile` 的 `CreateOptions`/`Ea` 由 `NtKernel` 的 `extended_argument_reader` 从 `frame.sp` 之后读取；这是 WinDroid 当前 trap ABI 的约定，与真实 Windows ARM64 `ntdll` 桩的调用约定（如 X8 是否传栈参数等）是否一致，需要在真实 `ntdll.dll` + 真实 guest 代码上复核。`wnkernel` 同一进程内安装过滤器后无法移除（seccomp 语义），探针只 TRAP Linux syscall 18，故其余 libc 调用不受影响；真实运行时需要独立进程隔离。
 
 ---
 
 ## 7. CI 现状与复现命令
 
-以下 job 已落地在 `.github/workflows/ci.yml`：`host-wnprobe-linux-arm64`（显示名 `host probes (Linux arm64 native run)`）在 `ubuntu-24.04-arm` 上原生构建并运行 `wnprobe`、`wnkernel` 与 `wnpe`，`android-arm64` job 做 NDK 交叉编译；Android 探针 APK 由 `.github/workflows/android-apk.yml` 构建并上传 `windroid-probe-apk` 产物（同时打包三个原生探针）。保留命令如下供手动复现：
+以下 job 已落地在 `.github/workflows/ci.yml`：`host-wnprobe-linux-arm64`（显示名 `host probes (Linux arm64 native run)`）在 `ubuntu-24.04-arm` 上原生构建并运行 `wnprobe`、`wnkernel`、`wnpe` 与 `wnrealntdll`（CI 不提供微软样本，`wnrealntdll` 干净 SKIP），`android-arm64` job 做 NDK 交叉编译；Android 探针 APK 由 `.github/workflows/android-apk.yml` 构建并上传 `windroid-probe-apk` 产物（同时打包四个原生探针）。保留命令如下供手动复现：
 
 ### 7.1 `host-wnprobe-linux-arm64`（真正运行两个探针）
 

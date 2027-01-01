@@ -109,3 +109,23 @@ target_include_directories(wnpe PRIVATE
 target_compile_features(wnpe PRIVATE cxx_std_20)
 target_compile_options(wnpe PRIVATE -Wall -Wextra -Wpedantic -fPIE)
 target_link_options(wnpe PRIVATE -pie "-Wl,-z,max-page-size=16384")
+
+add_executable(wnrealntdll
+    src/wnrealntdll.cpp
+    src/seccomp_filter.cpp
+    src/ucontext_bridge.cpp
+)
+
+# Reads a user-supplied real Windows ARM64 ntdll.dll at runtime (never embedded
+# or downloaded), rewrites its syscall stubs in memory to the gate shape, binds
+# services by name and runs the self-made hello_real PE on the real SSNs.
+target_link_libraries(wnrealntdll PRIVATE windroid_core)
+
+target_include_directories(wnrealntdll PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tests
+)
+
+target_compile_features(wnrealntdll PRIVATE cxx_std_20)
+target_compile_options(wnrealntdll PRIVATE -Wall -Wextra -Wpedantic -fPIE)
+target_link_options(wnrealntdll PRIVATE -pie "-Wl,-z,max-page-size=16384")

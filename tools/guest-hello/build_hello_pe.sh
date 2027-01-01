@@ -42,11 +42,16 @@ fi
 
 mkdir -p build
 "$bin/clang$exe" --target=aarch64-windows-msvc -c hello.S -o build/hello.obj
+"$bin/clang$exe" --target=aarch64-windows-msvc -DWINDROID_REAL_NTDLL_GATE \
+    -c hello.S -o build/hello_real.obj
 "$bin/llvm-dlltool$exe" -m arm64 -d ntdll.def -l build/ntdll.lib
 # MSYS/Git Bash would otherwise rewrite the /option:value switches into paths.
 MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 \
     "$bin/ld.lld$exe" -flavor link /entry:entry /subsystem:console /nodefaultlib \
     /machine:arm64 /Brepro /out:build/hello.exe build/hello.obj build/ntdll.lib
+MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 \
+    "$bin/ld.lld$exe" -flavor link /entry:entry /subsystem:console /nodefaultlib \
+    /machine:arm64 /Brepro /out:build/hello_real.exe build/hello_real.obj build/ntdll.lib
 
 python_bin=""
 for candidate in python3 python; do
@@ -62,3 +67,4 @@ if [ -z "$python_bin" ]; then
     exit 1
 fi
 "$python_bin" embed.py build/hello.exe ../../tests/hello_pe_fixture.hpp
+"$python_bin" embed.py build/hello_real.exe ../../tests/hello_real_pe_fixture.hpp kHelloRealPeImage
