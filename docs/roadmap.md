@@ -1,7 +1,7 @@
 # 路线图（Roadmap）
 
 > 文档不承诺日历日期；每个里程碑用**可复现的退出标准**定义“完成”。
-> 当前阶段：**M0/M1 进行中，M2 核心服务已在宿主侧落地**——仓库已建立，架构与 ADR 已落地，`windroid_core` 已包含 PE 导出表、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 与对象/句柄、等待同步、区段、文件等服务族（26 个按名字注册的内置处理器，110 个宿主单元测试）；`host/wnprobe` 的原型代码已编译通过 NDK 交叉编译检查，Linux arm64 原生运行由 CI 验证。Android 壳、真机上的 seccomp/SIGSYS 集成与 PE 执行仍未完成。
+> 当前阶段：**M0/M1 进行中，M2 核心服务已在宿主侧落地**——仓库已建立，架构与 ADR 已落地，`windroid_core` 已包含 PE 导出表、ARM64 SVC 服务桩解码、系统调用表、TrapFrame/`SvcTrap`、地址空间记账模型、`NtKernel` 与对象/句柄、等待同步、区段、文件等服务族（26 个按名字注册的内置处理器，110 个宿主单元测试，Linux GCC/Clang 与 Windows MSVC CI 通过）；`host/wnprobe` 已在 Linux arm64 CI 与 HONOR BKQ-AN00（Android 17 / API 37）真机上运行通过。**Android 探针 APK**（`dev.windroid.app`）已可在普通 App 进程内完成 seccomp/SIGSYS → `SvcTrap` → 用户态处理器链路（app 域 14/14 检查通过，证据见 [evidence](evidence/)；16 KiB 页对齐）。完整 Android 运行时壳、会话守护与真实 PE 加载/执行仍未完成。
 > 状态标记：`[x]` 已完成 · `[~]` 进行中 · `[ ]` 未开始 · `?` 待真机验证。
 
 ## M0 · 架构与基石（当前）
@@ -12,7 +12,7 @@
 - [x] 架构文档、5 个 ADR、社区协作规范与模板
 - [x] GitHub 仓库、CI（Ubuntu GCC/Clang + Windows MSVC）、议题与里程碑
 - [x] 核心模块：PE32+ 导出表解析（ARM64）、SVC 服务桩解码、按名字注册/按 SSN 绑定的系统调用表 + 单元测试
-- [ ] 真实手机兼容性矩阵（Android 版本、内核、页大小、SELinux/W^X、PhantomProcessKiller 行为）
+- [~] 真实手机兼容性矩阵（Android 版本、内核、页大小、SELinux/W^X、PhantomProcessKiller 行为）：已在 HONOR BKQ-AN00（Android 17 / API 37，4 KiB 内核页但要求 ELF 16 KiB 对齐）验证探针 App 域 14/14 通过；更多机型待补
 - [ ] 在 **真实 Windows Arm 镜像** 上验证 `ntdll.dll`/`win32u.dll` 服务桩格式与本文档描述一致（扩大样本到多个 build）
 - [x] Android NDK `arm64-v8a` 交叉编译 job：CI 已编译 `windroid_core`（后续再逐步纳入最小 native 库、host/system）
 - [ ] 用最小 Android 工程跑通“前台 Service 拉起 native 进程 + 共享内存回显”的空壳演示
@@ -23,11 +23,12 @@
 
 目标：在真实 ARM64 手机上演示“guest 执行 `svc` → 用户态内核应答”。
 
-> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 内置的 6 个内存处理器以及 110 个宿主单元测试；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。宿主原型 `host/wnprobe`（raw `svc` + seccomp `SECCOMP_RET_TRAP` + `SIGSYS` 处理器 + `ucontext` ↔ `TrapFrame` 映射）已实现并完成 NDK 交叉编译；CI 新增 Linux arm64 原生构建并运行 `wnprobe` 的 job（结果以 Actions 为准）。**尚未完成**：Android App 内的 seccomp 接入、备用信号栈、真实后备存储、在设备上运行 PE。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)。
+> 当前进度：宿主可测试的纯逻辑部分已完成——`TrapFrame`、`SyscallTable`（按名字注册/按 SSN 绑定）、`SvcTrap`（非 `SVC` 指令不触碰现场；已绑定调用并写回 `x0`、前进 PC；未绑定返回 `STATUS_NOT_IMPLEMENTED` 并记录追踪）、`AddressSpace` 纯记账模型、`NtKernel` 内置的 6 个内存处理器以及 110 个宿主单元测试；Windows MSVC / Linux GCC / Clang 构建并经 Android NDK `arm64-v8a` 交叉编译检查。宿主原型 `host/wnprobe`（raw `svc` + seccomp `SECCOMP_RET_TRAP` + `SIGSYS` 处理器 + `ucontext` ↔ `TrapFrame` 映射）已在 `ubuntu-24.04-arm` CI 原生运行通过，并被封装进 **Android 探针 APK**（`dev.windroid.app`），2027-01-01 在 HONOR BKQ-AN00（Android 17 / API 37）的普通 App 进程内 14/14 通过：备用信号栈、`SIGSYS` 派发、寄存器写回与 PC 前进均已真机验证；App 域继承的 zygote seccomp 策略会 trap Linux syscall 18，探针以 `--app-domain` 跳过父进程该隔离调用。**尚未完成**：真实 guest/wkernel 的完整 seccomp 规则、真实后备存储与 PE 执行。详细语义与限制见 [研究笔记：内存模型与地址空间](research/memory-model.md)，真机证据见 [evidence](evidence/)。
 
-- [ ] seccomp 规则原型：guest `svc` 触发 `SIGSYS`，`wnkernel` 自身 `svc` 正常放行（RFC-0001）
-- [~] 寄存器现场保存/恢复：可移植 `TrapFrame` 结构已实现；备用信号栈、`SIGSYS` 处理与 `ucontext_t` 映射、`SyscallCall` 装配待在 Android 宿主层实现
-- [x] `SvcTrap`：从指令字取服务号 → `SyscallTable::resolve` → 调用处理器 → 写回 `x0`（宿主单测覆盖；Android 宿主接入待完成）
+- [~] seccomp 规则原型：guest `svc` 触发 `SIGSYS`，`wnkernel` 自身 `svc` 正常放行（RFC-0001）：`wnprobe` 已在 Linux arm64 CI 与 HONOR 真机 App 域验证 guest `svc` → `SIGSYS` 与自身 raw `getpid` 放行；App 域继承的 zygote 策略对 x8=18 返回 TRAP，完整 guest/内核放行规则待定
+- [~] 寄存器现场保存/恢复：可移植 `TrapFrame` 结构已实现；备用信号栈、`SIGSYS` 处理与 `ucontext_t` 映射已在 `wnprobe` 真机 App 域验证；真实 `SyscallCall` 装配待在 Android 运行时实现
+- [x] `SvcTrap`：从指令字取服务号 → `SyscallTable::resolve` → 调用处理器 → 写回 `x0`（宿主单测与真机探针覆盖）
+- [x] **Android 探针 APK**：`dev.windroid.app`（debug 签名，minSdk 29 / targetSdk 34，arm64-v8a，16 KiB ELF/zip 对齐），由 `android/build_apk.sh` 免 Gradle 构建，GitHub Actions `Android APK` 上传 `windroid-probe-apk` 产物；启动即在应用进程内运行 `wnprobe`，真机 14/14 通过（[evidence](evidence/)）
 - [x] 首批处理器：`NtTerminateProcess`、`NtAllocateVirtualMemory`、`NtFreeVirtualMemory`、`NtProtectVirtualMemory`、`NtQueryVirtualMemory`、`NtQuerySystemInformation`（M1 最小实现：宿主单测通过，guest 指针访问尚未故障安全、内存尚无真实后备，详见研究笔记）
 - [x] 地址空间最小模型（`AddressSpace` region 表 + 单元测试）
 - [ ] 最小自定义 ARM64 PE（hello-world）在真机由 `wnkernel` 映射并执行，打印字符串后正常退出

@@ -1,0 +1,197 @@
+package dev.windroid.app;
+
+import android.app.Activity;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.View;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+/**
+ * WinDroid runtime probe: a minimal, dependency-free Android activity that
+ * runs the packaged wnprobe executable inside the app and shows the result.
+ * The app targets the exact same user-mode path the future loader will use:
+ * raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS -> ucontext -> SvcTrap.
+ */
+public final class MainActivity extends Activity {
+    private static final int COLOR_BG = 0xFFF3F5F9;
+    private static final int COLOR_CARD = 0xFFFFFFFF;
+    private static final int COLOR_INK = 0xFF0F172A;
+    private static final int COLOR_MUTED = 0xFF64748B;
+    private static final int COLOR_ACCENT = 0xFF1D4ED8;
+    private static final int COLOR_OK = 0xFF15803D;
+    private static final int COLOR_BAD = 0xFFB91C1C;
+    private static final int COLOR_WARN = 0xFFB45309;
+    private static final int COLOR_TERMINAL = 0xFF0B1220;
+    private static final int COLOR_TERMINAL_TEXT = 0xFFE2E8F0;
+
+    private TextView statusView;
+    private TextView summaryView;
+    private TextView logView;
+    private Button runButton;
+    private boolean running;
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (getWindow() != null) {
+            getWindow().setStatusBarColor(COLOR_BG);
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        }
+        setContentView(buildContent());
+        runProbe();
+    }
+
+    private int dp(float value) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
+                getResources().getDisplayMetrics()));
+    }
+
+    private GradientDrawable rounded(int color, float radiusDp) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(color);
+        drawable.setCornerRadius(dp(radiusDp));
+        return drawable;
+    }
+
+    private LinearLayout.LayoutParams verticalParams(int height, int topMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, height);
+        params.topMargin = dp(topMarginDp);
+        return params;
+    }
+
+    private View buildContent() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COLOR_BG);
+        root.setPadding(dp(20), dp(18), dp(20), dp(16));
+        root.setFitsSystemWindows(true);
+
+        TextView brand = new TextView(this);
+        brand.setText("WinDroid");
+        brand.setTextColor(COLOR_INK);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(brand);
+
+        TextView tagline = new TextView(this);
+        tagline.setText("Android · 免 root Windows 兼容层");
+        tagline.setTextColor(COLOR_MUTED);
+        tagline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        root.addView(tagline, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 2));
+
+        TextView intro = new TextView(this);
+        intro.setText("运行时探针会在应用进程里触发 ARM64 的 svc 指令，由 seccomp 产生 SIGSYS，"
+                + "再交给用户态处理器模拟返回并推进指令指针。整个过程不需要 root。");
+        intro.setTextColor(COLOR_INK);
+        intro.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        intro.setLineSpacing(dp(3), 1f);
+        root.addView(intro, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 12));
+
+        String abi = Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown";
+        TextView device = new TextView(this);
+        device.setText("设备  " + Build.MANUFACTURER + " " + Build.MODEL + "\n"
+                + "系统  Android " + Build.VERSION.RELEASE + " · API " + Build.VERSION.SDK_INT + " · " + abi + "\n"
+                + "内核  " + System.getProperty("os.version", "unknown") + "\n"
+                + "应用  " + getPackageName() + " v0.1.0");
+        device.setTextColor(COLOR_MUTED);
+        device.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        device.setLineSpacing(dp(3), 1f);
+        device.setBackground(rounded(COLOR_CARD, 16));
+        device.setPadding(dp(14), dp(12), dp(14), dp(12));
+        root.addView(device, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 14));
+
+        LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackground(rounded(COLOR_CARD, 16));
+        statusCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        statusView = new TextView(this);
+        statusView.setText("准备运行");
+        statusView.setTextColor(COLOR_INK);
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        statusView.setTypeface(Typeface.DEFAULT_BOLD);
+        statusCard.addView(statusView);
+        summaryView = new TextView(this);
+        summaryView.setText("正在初始化探针");
+        summaryView.setTextColor(COLOR_MUTED);
+        summaryView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        statusCard.addView(summaryView, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 3));
+        root.addView(statusCard, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 14));
+
+        runButton = new Button(this);
+        runButton.setText("重新运行探针");
+        runButton.setAllCaps(false);
+        runButton.setTextColor(Color.WHITE);
+        runButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        runButton.setTypeface(Typeface.DEFAULT_BOLD);
+        runButton.setBackgroundTintList(ColorStateList.valueOf(COLOR_ACCENT));
+        runButton.setOnClickListener(v -> runProbe());
+        root.addView(runButton, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 12));
+
+        TextView logLabel = new TextView(this);
+        logLabel.setText("探针输出");
+        logLabel.setTextColor(COLOR_MUTED);
+        logLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        root.addView(logLabel, verticalParams(LinearLayout.LayoutParams.WRAP_CONTENT, 16));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(rounded(COLOR_TERMINAL, 16));
+        scroll.setPadding(dp(14), dp(12), dp(14), dp(12));
+        logView = new TextView(this);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        logView.setTextColor(COLOR_TERMINAL_TEXT);
+        logView.setLineSpacing(dp(2), 1f);
+        logView.setTextIsSelectable(true);
+        logView.setText("$ libwnprobe_exec.so\n");
+        scroll.addView(logView, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollParams.topMargin = dp(8);
+        root.addView(scroll, scrollParams);
+        return root;
+    }
+
+    private void runProbe() {
+        if (running) {
+            return;
+        }
+        running = true;
+        runButton.setEnabled(false);
+        statusView.setText("正在运行探针…");
+        statusView.setTextColor(COLOR_WARN);
+        summaryView.setText("执行 ARM64 seccomp / SIGSYS 检查");
+        logView.setText("$ libwnprobe_exec.so\n\n");
+        final android.content.Context appContext = getApplicationContext();
+        Thread worker = new Thread(() -> {
+            final ProbeRunner.Result result = ProbeRunner.run(appContext);
+            runOnUiThread(() -> {
+                running = false;
+                runButton.setEnabled(true);
+                logView.setText(result.output);
+                if (result.passed) {
+                    statusView.setText("ALL PASS");
+                    statusView.setTextColor(COLOR_OK);
+                    summaryView.setText(result.checks + " 项检查全部通过 · exit=" + result.exitCode
+                            + " · " + result.elapsedMs + " ms");
+                } else {
+                    statusView.setText("FAILED");
+                    statusView.setTextColor(COLOR_BAD);
+                    summaryView.setText(result.checks + " 项检查 · " + result.failures + " 项失败 · exit="
+                            + result.exitCode + " · " + result.elapsedMs + " ms");
+                }
+            });
+        }, "windroid-probe-runner");
+        worker.start();
+    }
+}

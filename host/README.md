@@ -14,7 +14,7 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
 
 本目录只新增文件，不改根 `CMakeLists.txt`、`include/`、`src/`、`tests/`、`host/` 之外的文件。根 `CMakeLists.txt` 已经通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程已有的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
 
-> **当前状态（如实）**：本机是 Windows x64，没有 arm64 Linux 设备、模拟器、qemu-user，也没有可用的 WSL 发行版，**`wnprobe` 的运行时行为尚未在本机执行验证**。本机已验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 host 被干净跳过；对产物做了 ELF / 反汇编检查。运行验证请在 arm64 Linux（CI `ubuntu-24.04-arm` 或真机）执行，见 [§3.2](#32-linux-aarch64原生构建本机未运行ci-目标) 与 [§7](#7-ci-建议)。
+> **当前状态（2027-01-01）**：本开发机是 Windows x64，不能直接运行 aarch64 ELF；但 `wnprobe` 的运行时行为**已在两处实测通过**：① GitHub Actions `ubuntu-24.04-arm`（Linux glibc）原生构建并运行，退出码 0、14/14 `[PASS]`；② 真机 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 上以 `adb shell`（shell 域）和 **Android 探针 APK `dev.windroid.app`（普通 App 进程域）** 运行，均 14/14 `[PASS]`、退出码 0。App 域由 `--app-domain` 模式运行（App 进程继承的 zygote seccomp 策略会 trap Linux syscall 18，见 [§2](#2-探针调用矩阵与-14-项检查) 与 [§3.4](#34-android-真机运行shell-域与-app-域已验证)）；原始报告与截图见 [`docs/evidence/`](../docs/evidence/README.md)。APK 中的原生探针以 16 KiB 对齐链接（`-Wl,-z,max-page-size=16384`），APK 构建/签名/安装说明见 [`android/README.md`](../android/README.md)。本机仍验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 host 被干净跳过；ELF / 反汇编检查。
 
 ---
 
@@ -22,15 +22,16 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
 
 | 文件 | 作用 |
 | --- | --- |
-| `host/CMakeLists.txt` | 仅在 Android arm64-v8a 或 Linux aarch64 时定义 `wnprobe`；其它平台打印 `skipped` 并 `return()`。`-Wall -Wextra -Wpedantic -fPIE`，链接 `-pie`，链接 `windroid_core`，include `host/src` 与 `../tests`（后者只给纯头文件 `pe_fixture.hpp`）。 |
+| `host/CMakeLists.txt` | 仅在 Android arm64-v8a 或 Linux aarch64 时定义 `wnprobe`；其它平台打印 `skipped` 并 `return()`。`-Wall -Wextra -Wpedantic -fPIE`，链接 `-pie "-Wl,-z,max-page-size=16384"`（16 KiB 页对齐，Android 15+ 要求），链接 `windroid_core`，include `host/src` 与 `../tests`（后者只给纯头文件 `pe_fixture.hpp`）。 |
 | `host/src/probe_protocol.hpp` | 共享常量、子进程阶段/退出码枚举、`HandlerRecord` / `TraceRecord` / `ProbeReport` POD 布局。 |
 | `host/src/seccomp_filter.hpp/.cpp` | 生成并安装 7 条 cBPF 的 seccomp 过滤器：仅对 `AUDIT_ARCH_AARCH64` 且 `nr == 18` 返回 `SECCOMP_RET_TRAP`，其余一切 `ALLOW`。 |
 | `host/src/sigsys_dispatch.hpp/.cpp` | `sigaltstack` + `sigaction(SIGSYS, SA_SIGINFO \| SA_ONSTACK)` 安装；SIGSYS handler 本体（signal-safe）以及 SVC 定位与 `SvcTrap` 派发、`ucontext` 写回。 |
 | `host/src/ucontext_bridge.hpp/.cpp` | 平台 `ucontext_t` ↔ `windroid::TrapFrame`：Android arm64-v8a 复用 core 的 `capture_trap_frame`/`restore_trap_frame`；AArch64 Linux(glibc) 直接读写 `uc_mcontext`（`struct sigcontext`）。 |
 | `host/src/guest_svc.hpp` | 三条 raw SVC 内联汇编包装：`raw_svc_probe_ssn`（`svc #0x1A2B`）、`raw_svc_unbound_ssn`（`svc #0x1A2C`）、`raw_svc_zero`（`svc #0`）。返回 `{x0, after_marker, svc_pc}`。 |
 | `host/src/probe_services.hpp/.cpp` | `NtProbeSvc` handler、trace sink、`build_probe_service()`（`register_handler` + `make_service_image` + `bind_image`）、`publish_probe_report()`。 |
-| `host/src/wnprobe.cpp` | `main`：建表/绑定/共享内存 → `fork` → 子进程实验（安装信号处理、`NO_NEW_PRIVS`、过滤器、对照调用、两次 guest 陷阱）→ 父进程等待/超时/父隔离对照/14 项检查/打印报告、退出码。 |
+| `host/src/wnprobe.cpp` | `main(int argc, char** argv)`：支持 `--app-domain`；行缓冲 stdout；建表/绑定/共享内存 → `fork` → 子进程实验（安装信号处理、`NO_NEW_PRIVS`、过滤器、对照调用、两次 guest 陷阱）→ 父进程等待/超时/父隔离对照/14 项检查/打印报告、退出码。App 域模式跳过父进程对 raw `svc` x8=18 的隔离探测，检查 14 改为确认父进程 raw `svc #0` getpid 正常且 pid 不变。 |
 | `host/README.md` | 本文件（设计、内核依据、构建证据、CI、未验证项）。 |
+| `android/` | Android 探针 APK 工程（`dev.windroid.app`）：`build_apk.sh` 免 Gradle 构建、`ProbeRunner`/`MainActivity`（App 启动即在应用进程内运行内置 `libwnprobe_exec.so --app-domain`）、16 KiB 对齐与 CI 工作流；见 [`android/README.md`](../android/README.md)。 |
 
 ---
 
@@ -71,6 +72,8 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
 
 子进程各阶段写入共享报告 `child_stage`（0..10，10=done），失败时返回 `kExit*` 退出码（10..19，见 `probe_protocol.hpp`）；父进程超时 20 秒会用 `SIGKILL` 结束子进程，防止 handler 缺陷导致死循环挂住 CI。
 
+**`--app-domain` 模式（Android App 进程内）**：普通 App 由 zygote fork，已继承系统 seccomp 策略；探针在 HONOR BKQ-AN00 / Android 17 上实测发现，**未安装 SIGSYS 处理器的父进程执行 raw `svc #0` + x8=18（`__NR_lookup_dcookie`）时直接被 `SECCOMP_RET_TRAP` 终止**（Java 观察到 `exit=159`，即 SIGSYS=31 的退出状态），此前 `probe-report.txt` 只有 `result=FAIL checks=0 ... exit=159`。因此 `ProbeRunner` 传入 `--app-domain`：子进程仍完整运行过滤器和两次 guest `svc` 陷阱；父进程跳过自身 x8=18 探测，检查 14 变为 `app-domain parent: raw svc #0 getpid() works and pid is unchanged (raw x8=18 isolation probe skipped)`，其余 13 项不变，总数仍为 14。`setvbuf(stdout, nullptr, _IOLBF, ...)` 让输出行缓冲，避免父进程异常终止时丢失整段报告。
+
 ---
 
 ## 3. 构建与已验证证据
@@ -97,7 +100,7 @@ $ndk   = "$sdk\ndk\27.2.12479018"
 本机结果（`--clean-first` 全量重编译）：
 
 - configure exit 0；build exit 0，共 18 步：`windroid_core` 的 11 个源文件（含 `src/trap_frame_android.cpp`）→ `libwindroid_core.a` → host 5 个源文件 → `Linking CXX executable host\wnprobe`。
-- 产物：`build-host-ndk/host/wnprobe`，**1,766,736 字节**（`/build-*/` 已被 `.gitignore` 忽略）。
+- 产物：`build-host-ndk/host/wnprobe`（加 16 KiB 对齐链接选项后为 1,767,520 字节；`/build-*/` 已被 `.gitignore` 忽略）。
 - `llvm-readelf -h`：`Class: ELF64`、`Type: DYN (Shared object file)`、`Machine: AArch64`；`llvm-readelf -d`：`FLAGS_1: NOW PIE`、`BIND_NOW`，`NEEDED: libm.so, libdl.so, libc.so`；`INTERP: /system/bin/linker64`（NDK 目标为 Android API 29，故产物是 **Android 可执行文件**，不是 glibc Linux 可执行文件——它不能在 Ubuntu 上直接原生运行，见 §3.2/§7）。
 - 独立复核（更严格的警告选项）：用 NDK `clang++.exe --target=aarch64-linux-android29 --sysroot=<ndk sysroot> -std=c++20 -O2 -g -DANDROID -fPIE -fstack-protector-strong -Wall -Wextra -Wpedantic -Werror` 逐个编译 `src/{arm64,pe_image,syscall_table,svc_trap,trap_frame,trap_frame_android}.cpp` 与 `host/src/*.cpp`，再 `-pie` 链接到 `build-host-ndk/isolated/wnprobe`（1,435,080 字节）：**0 warning、0 error、link exit 0**（隔离目录仅用于更严格编译检查）。
 
@@ -124,7 +127,7 @@ $ndk   = "$sdk\ndk\27.2.12479018"
 
 可见 `ADR` 始终算出 `svc_pc = ADR地址 + 8`（即 `svc` 指令字地址），SVC 后紧邻 `mov x9, #0x5a`（`after_marker` 在编译器的分配下落在 x9/x10/x26 等输出寄存器）。
 
-### 3.2 Linux aarch64（原生构建；本机未运行，CI 目标）
+### 3.2 Linux aarch64（原生构建；CI 已验证运行）
 
 `host/CMakeLists.txt` 同时接受 **Linux aarch64/arm64**（glibc）原生构建；`ucontext_bridge.cpp` 的 glibc 分支直接读写 `ucontext_t::uc_mcontext`（`struct sigcontext` 的 `regs[31]`、`sp`、`pc`、`pstate`）。在 arm64 Linux 机器/runner 上：
 
@@ -134,7 +137,7 @@ cmake --build build-linux-arm64 --target wnprobe --parallel
 ./build-linux-arm64/host/wnprobe        # 预期退出码 0，最后一行：ALL PASS (14 checks)
 ```
 
-- 这条路径 **本机没有编译或运行**（Windows x64，无 aarch64 Linux 编译器/运行环境；NDK 产物是 Android/bionic ELF，需要 `/system/bin/linker64`，不能在 Ubuntu 原生执行）。glibc 分支仅按 glibc aarch64 头文件布局编写并人工核对；首次在 arm64 Linux 上构建若遇头文件/宏差异，属于计划内需由 CI 暴露的风险（见 §6）。
+- 这条路径在 Windows x64 开发机上不能直接编译/运行（NDK 产物是 Android/bionic ELF，需要 `/system/bin/linker64`），但 **CI 的 `ubuntu-24.04-arm` job 已原生构建并运行 `host/wnprobe` 通过：14/14 `[PASS]`、退出码 0**。glibc 分支已由 CI 实测验证。
 - 运行时若需要更详细的证据，直接看 stdout 的 `[INFO] record[i]` 行：它会打印 `raw_pc`（相对 `svc_pc` 的关系）、`si_call_addr`（相对 `svc_pc` 的关系）、`si_syscall`、`si_code`、`si_errno`、`via`（定位方式）等真实值。
 
 ### 3.3 Windows MSVC 根构建（host 干净跳过，本机已验证）
@@ -152,18 +155,19 @@ $cmake = 'C:\Users\Administrator\AppData\Local\Android\Sdk\cmake\3.22.1\bin\cmak
 - build exit 0：`windroid_core.vcxproj -> build-host-msvc\Release\windroid_core.lib`；`build-host-msvc` 中没有生成任何 host 目标（`CMakeCache.txt` 不含 `wnprobe`），host 目录下只有 CMake 自动生成的脚手架。
 - 说明：`build-host-msvc` 是本任务新建的独立构建目录，未触碰其它成员正在使用的 `build/`。
 
-### 3.4 Android 设备上试运行（后续步骤，本机未验证）
+### 3.4 Android 真机运行：shell 域与 App 域（已验证）
 
-`wnprobe` 是一个独立的 Android arm64 ELF 可执行文件（**不是 APK，也不是 JNI 库**），构建产物为 `build-host-ndk/host/wnprobe`（`/system/bin/linker64`、bionic、`PIE`、`BIND_NOW`）。拿到 arm64 Android 设备/模拟器后可尝试：
+测试设备：**HONOR BKQ-AN00**（型号 `BKQ_AN00`），Android 17 / API 37，arm64-v8a，内核 `6.12.81-android16-6-g890797cbdad4-abogki586174351-4k`，SELinux shell 域 `u:r:shell:s0`；通过无线 ADB 连接 `192.168.4.4:37735`。
 
-```bash
-adb push build-host-ndk/host/wnprobe /data/local/tmp/wnprobe
-adb shell chmod 755 /data/local/tmp/wnprobe
-adb shell /data/local/tmp/wnprobe        # 预期：ALL PASS (14 checks)，退出码 0
-```
+**（a）shell 域直接运行**：`wnprobe` 构建产物为独立 Android arm64 ELF（`/system/bin/linker64`、bionic、`PIE`、`BIND_NOW`）。`adb push build-host-ndk/host/wnprobe /data/local/tmp/wnprobe && adb shell chmod 755 /data/local/tmp/wnprobe && adb shell /data/local/tmp/wnprobe` 实测退出码 0、`ALL PASS (14 checks)`，其中包含父进程 raw `svc #0` + x8=18 的隔离探测（shell 域未被 zygote 策略 trap）。
 
-- 在 `adb shell`（`shell` 域）下运行与在应用进程里运行并不等价：**应用进程由 zygote fork，会继承 zygote 的 seccomp 策略**（其上再叠加我们的 BPF 过滤器——嵌套过滤器按最严格结果生效，可能改变允许/拦截行为）；还受 **SELinux 域**限制、**W^X / 可执行内存策略**（本程序是磁盘上的 PIE 可执行文件，不是 JIT 代码）、信号备用栈限制、`PR_SET_NO_NEW_PRIVS` 与 seccomp 安装权限等影响；`__NR_lookup_dcookie`（18）在 Android 内核/GKI 上的接线与 errno 也可能与 Ubuntu 不同（本探针父进程检查只要求负数 errno）。
-- 嵌入真实 Android 应用（jniLibs/`exec` 或直接链接进 native 库）需要另行设计、打包与真机验证；**本任务只交付主机原型与 NDK 交叉编译验证，以上 Android 应用侧与真机行为均未验证**。
+**（b）普通 App 进程域（探针 APK `dev.windroid.app`）**：APK 打包可执行文件为 `lib/arm64-v8a/libwnprobe_exec.so`（16 KiB 对齐），App 进程（应用 UID，非 root）启动后由 `ProbeRunner` 执行 `exec --app-domain`，界面显示结果并把报告写入 App 私有目录 `files/probe-report.txt`。2027-01-01 10:10:43 实测：**`result=PASS checks=14 failures=0 exit=0 elapsedMs=104`、`ALL PASS (14 checks)`**，原始报告见 [`docs/evidence/app-domain-probe-honor-bkq-an00.txt`](../docs/evidence/app-domain-probe-honor-bkq-an00.txt)，界面截图见 [`docs/evidence/app-domain-probe-honor-bkq-an00.png`](../docs/evidence/app-domain-probe-honor-bkq-an00.png)。关键观察：`si_syscall=18`、`si_code=1 (SYS_SECCOMP)`、`si_errno=0`、`raw_pc = si_call_addr = svc_pc+4`、`via=si_call_addr-4`、handler 进入 2 次且均运行在备用信号栈（`altstack_hits=2`）、探针 `x0=0x57494E44`、未绑定 `x0=0xC0000002`、恢复 `pc=svc_pc+4`、trace 仅 1 条（未绑定调用）。
+
+**应用域与 shell 域的关键差异**：App 进程由 zygote fork，继承系统已有的 seccomp 过滤器；在 HONOR Android 17 上，没有自装 SIGSYS 处理器的父进程执行 raw `svc #0` + x8=18 时被内核以 `SECCOMP_RET_TRAP` 终止（SIGSYS，Java `Process.waitFor` 得到 `exit=159`），所以 `--app-domain` 跳过父进程的 x8=18 隔离探测（见 §2）。这证明 app 域上「我们自己的过滤器 + 继承的过滤器」嵌套生效：探针 BPF 对 x8=18 的 TRAP 在子进程安装 SIGSYS 处理器后正常可接管；其余系统调用（x8=172/64 等）仍被继承策略放行。其它 Android 版本/OEM 的继承策略可能不同，见 §6。
+
+**16 KiB 页对齐（Android 15+ 要求）**：最初链接未指定 `max-page-size`，`llvm-readelf -l` 显示 PT_LOAD `Align 0x1000`；在 HONOR 上安装/启动时系统弹出兼容性警告「此应用不符合 16 KB 对齐要求。ELF 文件对齐检查失败：lib/arm64-v8a/libwnprobe_exec.so LOAD 区段未对齐」。修复：`host/CMakeLists.txt` 链接选项加入 `-Wl,-z,max-page-size=16384`（PT_LOAD `Align 0x4000`）；`android/build_apk.sh` 将原生库以 `ZIP_STORED` 打包并用 `zipalign -P 16` 对齐后自检。修复后重新安装（必要时先卸载旧包以清除系统已缓存的警告），警告消失，界面正常显示 ALL PASS。
+
+APK 构建、安装、产物与 CI 说明见 [`android/README.md`](../android/README.md)。
 
 ---
 
@@ -311,35 +315,35 @@ host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用
 | SVC 反汇编核对 | 7 条 `svc`：`svc #0`×4、`svc #0x1a2b`×2、`svc #0x1a2c`×1（指令字分别为 `0xd4000001`、`0xd4034561`、`0xd4034581`）；三条包装的 `ADR+8` 地址均指向对应 SVC；SVC 后紧跟 `mov x?, #0x5a` | `llvm-objdump -d` |
 | MSVC 根 configure | 通过，exit 0；输出 `WinDroid wnprobe: skipped (... current target is 'Windows AMD64')` | `build-host-msvc/` |
 | MSVC 根 build（Release） | 通过，exit 0；只构建 `windroid_core.lib`，无 host 目标 | `build-host-msvc/Release/windroid_core.lib` |
-| **实际运行 `wnprobe`** | **未验证**（本机无 arm64 Linux 运行环境） | 见 §6 |
+| **实际运行 `wnprobe`（Linux arm64）** | **通过**：CI `ubuntu-24.04-arm` job，退出码 0，`ALL PASS (14 checks)` | Actions `ci.yml` 日志 |
+| **实际运行 `wnprobe`（HONOR 真机 shell 域）** | **通过**：`adb shell` 直接执行，退出码 0，`ALL PASS (14 checks)`（含父进程 x8=18 探测） | 见 §3.4(a) |
+| **实际运行 `wnprobe`（HONOR 真机 App 域）** | **通过**：探针 APK `dev.windroid.app`，2027-01-01 10:10:43，`result=PASS checks=14 failures=0 exit=0 elapsedMs=104`，`ALL PASS (14 checks)` | [`docs/evidence/app-domain-probe-honor-bkq-an00.txt`](../docs/evidence/app-domain-probe-honor-bkq-an00.txt)、[`.png`](../docs/evidence/app-domain-probe-honor-bkq-an00.png) |
+| Android 探针 APK（16 KiB 对齐） | 构建、签名、安装、`zipalign -c -P 16 4` 与 ELF PT_LOAD `Align 0x4000` 均通过；修复对齐后 HONOR 兼容性警告消失 | `android/build/WinDroid-probe-debug.apk`、§3.4 |
 
-复现命令见 §3.1 / §3.3；本机所有构建目录（`build-host-ndk/`、`build-host-msvc/`）均匹配 `.gitignore` 的 `/build-*/`，不进入版本库。
-
-> 备注：NDK 构建第一次尝试时，其他成员正在修改的 `include/windroid/file_system.hpp:495`（`explicit NtFileServices(const Options& options = {});` 与嵌套 `Options::default_drive = 0`）在 Clang 18 下报 `default member initializer ... needed within definition of enclosing class`；已通知 lead，该文件随后由 owner 修复，之后 host 构建全程通过。本任务未修改 `include/` 或 `src/`。
+复现命令见 §3.1 / §3.3 / §3.4；本机 `build-host-ndk/`、`build-host-msvc/` 与 `android/build/` 均被 `.gitignore` 忽略，不进入版本库。
 
 ---
 
 ## 6. 未验证项与风险（如实声明）
 
-1. **运行时行为全部未在本机执行**：本机为 Windows x64；无 Android 设备/模拟器、无 qemu-user、无 docker；`wsl.exe` 存在但无任何已安装发行版。因此以下内容目前只是“按内核源码设计 + 编译/链接/静态检查通过”，**没有**观察到真实 PASS 输出：
-   - SIGSYS 是否按预期在备用栈上送达、handler 进入次数与记录；
-   - 真实内核上 `ucontext.pc` 与 `si_call_addr` 的实际值/关系（源码推断：正常均为 `SVC+4`，`via=si_call_addr-4`）；
-   - 探针 `x0=0x57494E44`、未绑定 `x0=0xC0000002`、marker `0x5A`、trace 内容、父进程隔离。
-   CI 运行后请以 stdout 的 `[PASS]/[FAIL]`、`[INFO] record[...]` 与 `ALL PASS (14 checks)` 为准。**本文件不声称已运行通过。**
-2. **Linux glibc aarch64 构建分支未在本机编译**：本机只验证了 NDK（bionic、`__ANDROID__`）路径；`ucontext_bridge.cpp` 的 `#elif defined(__aarch64__) && defined(__linux__)`（glibc）分支、glibc 下 `_GNU_SOURCE` + `si_call_addr`/`si_syscall`、`mcontext_t` 字段仅按头文件布局人工核对。`ubuntu-24.04-arm` CI job 将首次验证该路径；若 glibc 头文件有差异，预计只需小幅调整（`ucontext_bridge.cpp` / feature 宏），不影响设计。
-3. **Android 真机运行未验证**：构建产物是 Android ELF（`/system/bin/linker64`、bionic），未在设备/模拟器上执行；即使 `adb shell` 环境通常允许非特权进程在 `NO_NEW_PRIVS` 后安装 seccomp，也未实测。应用进程侧风险（zygote 继承的 seccomp 策略、SELinux、W^X/可执行文件加载、信号栈、`__NR_lookup_dcookie` 在 Android 内核上的接线等）均未验证；本原型不是 APK。
-3b. **GCC 零警告未验证**：本机只有 MSVC 与 NDK Clang 18；`-Wall -Wextra -Wpedantic`（以及 `-Werror`）下的零警告只对 Clang 18/NDK 验证过，Ubuntu 24.04 的 GCC 13 仅由 CI 首次检验（根构建未开 `-Werror`，即使出现个别警告也不会阻断构建，但需按任务要求清零）。
+1. **运行时行为已实测，但本机（Windows x64）不能直接执行 aarch64 ELF**：实际运行证据来自 CI `ubuntu-24.04-arm`（Linux glibc）与 HONOR BKQ-AN00 真机（`adb shell` shell 域与 `dev.windroid.app` App 域）。三处均观察到 14 行 `[PASS]`、`ALL PASS (14 checks)`、退出码 0，包括：
+   - SIGSYS 在专用备用信号栈上送达，handler 进入 2 次、记录 2 条、`altstack_hits=2`、无定位失败/溢出；
+   - 在 HONOR Android 17 上 `raw_pc = si_call_addr = svc_pc+4`、`via=si_call_addr-4`；探针 `x0=0x57494E44`、未绑定 `x0=0xC0000002`、SVC 后标记 `0x5A`、trace 仅 1 条（未绑定调用）；父进程隔离探测在 shell 域通过。
+   证据见 [`docs/evidence/`](../docs/evidence/README.md) 与 CI 日志。
+2. **Linux glibc aarch64 构建分支**：`ucontext_bridge.cpp` 的 glibc 分支已由 CI `ubuntu-24.04-arm` 原生构建并运行通过；本机 Windows x64 仍只验证 NDK（bionic）路径。
+3. **Android 真机验证范围有限**：已在 HONOR BKQ-AN00（Android 17 / API 37，内核 6.12.81-android16）验证 shell 域与 App 域；App 域通过 `dev.windroid.app` 内置的 PIE 可执行文件 `libwnprobe_exec.so`（`extractNativeLibs=true`，APK 内 STORED + `zipalign -P 16`，ELF PT_LOAD `Align 0x4000`）运行。**实测发现**：App 进程继承的 zygote seccomp 策略会在父进程未装 SIGSYS 处理器时对 raw `svc` x8=18 返回 TRAP（进程被 SIGSYS 终止，Java 侧 `exit=159`），因此 `--app-domain` 跳过该父进程探测并 14/14 通过。其它 Android 版本/OEM/内核的继承策略、SELinux 域差异、W^X/可执行文件加载限制、SIGSYS 在更多设备上的行为、以及未来真实 guest 代码仍需在更多机型上验证；当前 APK 是 debug 签名的探针应用，不是正式发布包。
+3b. **GCC 零警告**：Ubuntu 24.04 GCC 13 的构建与测试已由 CI 验证通过；本机仍只有 MSVC 与 NDK Clang 18。
 4. **内核版本/平台差异**：内核结论基于 Linux v6.12 源码，并用 gVisor 的注释交叉验证了 ERESTART quirk；不同内核版本、Android GKI 或 gVisor/systrap 等沙箱可能表现不同。handler 已同时兼容 `raw_pc = svc_pc+4` 与 `raw_pc = svc_pc`，且对异常 siginfo/定位失败有兜底；若在非常规内核上检查失败，`[INFO] record[...]` 行会给出实际的 `raw_pc`/`si_call_addr`/`via`，便于判定。
-5. **`__NR_lookup_dcookie`（18）的假设**：≥6.8 内核（含 Ubuntu 24.04 的 6.8）上为 `sys_ni_syscall` → 父进程调用返回 `-ENOSYS`；≤6.6 为只读 `lookup_dcookie(0, NULL, 0)` → 负 errno。检查只要求 `x0 ∈ [-4095, -1]` 且不等于探针 magic。若某些内核/沙箱对此号有其它行为（返回 0、正数或杀死进程），父隔离检查会失败并打印 `parent:` 行；此时需要更换探针调用号（`probe_protocol.hpp` 中的 `kProbeLinuxSyscall`）。
+5. **`__NR_lookup_dcookie`（18）的假设**：≥6.8 内核（含 Ubuntu 24.04 的 6.8）上为 `sys_ni_syscall` → 父进程调用返回 `-ENOSYS`；≤6.6 为只读 `lookup_dcookie(0, NULL, 0)` → 负 errno。检查只要求 `x0 ∈ [-4095, -1]` 且不等于探针 magic。若某些内核/沙箱对此号有其它行为（返回 0、正数或杀死进程），父隔离检查会失败并打印 `parent:` 行；在 **App 域（Android zygote 子进程）** 上已实测此号被继承的 seccomp 策略 TRAP（不是负 errno），故 `--app-domain` 跳过父进程该探测；若要在其它 App 域用回隔离探测，需要更换探针调用号（`probe_protocol.hpp` 中的 `kProbeLinuxSyscall`）或安装 SIGSYS 处理器。
 6. **`si_errno == 0` 依赖**：过滤器使用 `SECCOMP_RET_TRAP`（data=0），`force_sig_seccomp(..., reason=0, ...)` 把 `si_errno` 设为 `reason=0`（源码见 §4.3）。若未来改成带 data 的 `SECCOMP_RET_TRAP`，检查需同步调整。
-7. **`--target` 为 Android API 29 的 bionic 语义**（如 `SIGSTKSZ` 差异被静态 64 KiB 数组规避）；NDK 版本固定 r27.2。
+7. **`--target` 为 Android API 29 的 bionic 语义**（如 `SIGSTKSZ` 差异被静态 64 KiB 数组规避）；NDK 版本固定 r27.2。链接选项 `-Wl,-z,max-page-size=16384` 是 Android 15+ 16 KiB 页对齐的硬要求（HONOR Android 17 实测会弹兼容性警告）。
 8. **检查 14 的“负 errno”范围**按 Linux `MAX_ERRNO=4095` 设定（`[-4095, -1]`）。
 
 ---
 
-## 7. CI 建议
+## 7. CI 现状与复现命令
 
-建议在 `.github/workflows/`（现有 CI 由 lead/其他成员维护，本任务不修改工作流文件）中增加两个 host job：
+以下 job 已落地在 `.github/workflows/ci.yml`（`host-wnprobe-linux-arm64` 原生运行与 `host-wnprobe-android-arm64` NDK 交叉编译）；Android 探针 APK 由 `.github/workflows/android-apk.yml` 构建并上传 `windroid-probe-apk` 产物。保留命令如下供手动复现：
 
 ### 7.1 `host-wnprobe-linux-arm64`（真正运行探针，推荐必加）
 
@@ -357,8 +361,8 @@ host 目标不编译 `tests/*.cpp`，不链接测试 framework；`tests/` 仅用
 ```
 
 - `runs-on: ubuntu-24.04-arm` 是 GitHub 托管 arm64 公开 runner 的标签（若仓库/计划无此 runner，可改成团队自托管 aarch64 runner 的标签；命令相同）。
-- 预期：退出码 0，输出 14 行 `[PASS]`、`ALL PASS (14 checks)`；若首次运行失败，保留 `[INFO] record[...]`/`[INFO] parent:` 等完整日志用于定位。
-- 说明：该 job 构建 `windroid_core`（含其他成员的源文件）在 Linux aarch64/GCC 下；如果其它成员源码在 Linux/GCC 下有编译问题，需要他们修复（host 目录本身不依赖那些模块的额外特性，只用 core 的 `SyscallTable`/`SvcTrap`/`PeImage`/arm64）。可先单独用 NDK job 验证 host 目标本身。
+- 实测：退出码 0，输出 14 行 `[PASS]`、`ALL PASS (14 checks)`；若首次运行失败，保留 `[INFO] record[...]`/`[INFO] parent:` 等完整日志用于定位。
+- 说明：该 job 构建 `windroid_core`（含其他成员的源文件）在 Linux aarch64/GCC 下；host 目录只用 core 的 `SyscallTable`/`SvcTrap`/`PeImage`/arm64。
 
 ### 7.2 `host-wnprobe-android-arm64`（NDK 交叉编译冒烟，可选）
 

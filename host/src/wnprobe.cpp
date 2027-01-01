@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <string_view>
 
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -201,7 +202,8 @@ int run_child(ProbeReport* report, const windroid::SvcTrap* trap) {
 
 void print_report(const ProbeReport& r, const BindingSummary& binding, std::uint64_t child_pid,
                   bool reaped, bool timed_out, int status, std::uint64_t parent_pid,
-                  const GuestSvcResult& parent_raw_pid, const GuestSvcResult& parent_lookup) {
+                  const GuestSvcResult& parent_raw_pid, const GuestSvcResult& parent_lookup,
+                  bool app_domain) {
     std::printf("[INFO] binding: parse_ok=%d handlers=%zu bound=%zu bind_report{bound=%zu already_bound=%zu ignored=%zu} "
                 "issues=%zu probe_entry=0x%04x probe_resolves=%d unbound_ssn_free=%d\n",
                 binding.parse_ok ? 1 : 0, binding.handler_count, binding.bound_count, binding.bound,
@@ -260,18 +262,37 @@ void print_report(const ProbeReport& r, const BindingSummary& binding, std::uint
                     t.arguments[6], t.arguments[7]);
     }
 
-    std::printf("[INFO] parent: pid=%" PRIu64 " raw_getpid=%" PRIu64 " after=0x%" PRIx64
-                " raw_svc#0_x8=18 -> x0=0x%016" PRIx64 " (signed %" PRId64 ") after=0x%" PRIx64 "\n",
-                parent_pid, parent_raw_pid.x0, parent_raw_pid.after_marker, parent_lookup.x0,
-                static_cast<std::int64_t>(parent_lookup.x0), parent_lookup.after_marker);
+    if (app_domain) {
+        std::printf("[INFO] parent: pid=%" PRIu64 " raw_getpid=%" PRIu64 " after=0x%" PRIx64
+                    " raw_svc#0_x8=18 probe skipped (app-domain mode: inherited seccomp may trap it)\n",
+                    parent_pid, parent_raw_pid.x0, parent_raw_pid.after_marker);
+    } else {
+        std::printf("[INFO] parent: pid=%" PRIu64 " raw_getpid=%" PRIu64 " after=0x%" PRIx64
+                    " raw_svc#0_x8=18 -> x0=0x%016" PRIx64 " (signed %" PRId64 ") after=0x%" PRIx64 "\n",
+                    parent_pid, parent_raw_pid.x0, parent_raw_pid.after_marker, parent_lookup.x0,
+                    static_cast<std::int64_t>(parent_lookup.x0), parent_lookup.after_marker);
+    }
 }
 
 // ------------------------------- parent ------------------------------------
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Line-buffer stdout so diagnostics survive an abnormal exit of the
+    // parent (for example a SIGSYS raised by an inherited app-domain filter).
+    std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+    bool app_domain = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--app-domain") {
+            app_domain = true;
+        }
+    }
     std::printf("wnprobe: arm64 seccomp/SIGSYS guest-syscall probe (WinDroid host prototype)\n");
+    if (app_domain) {
+        std::printf("[INFO] mode: app-domain (parent raw svc #0 x8=18 isolation probe skipped; "
+                    "inherited seccomp may trap it before a handler is installed)\n");
+    }
     std::printf("[INFO] config: Linux syscall nr=%u (__NR_lookup_dcookie); guest SSN 0x%04x bound to NtProbeSvc, "
                 "0x%04x unbound; x0..x7 = 0x%016" PRIx64 " 0x%016" PRIx64 " ... 0x%016" PRIx64 "; expected x0=0x%" PRIx64
                 " / 0x%" PRIx64 "\n",
@@ -350,8 +371,11 @@ int main() {
     std::uint64_t zero_args[8] = {};
     const std::uint64_t parent_pid = static_cast<std::uint64_t>(::getpid());
     const GuestSvcResult parent_raw_pid = raw_svc_zero(static_cast<std::uint64_t>(__NR_getpid), zero_args);
-    std::uint64_t lookup_args[8] = {};
-    const GuestSvcResult parent_lookup = raw_svc_zero(static_cast<std::uint64_t>(kProbeLinuxSyscall), lookup_args);
+    GuestSvcResult parent_lookup{};
+    if (!app_domain) {
+        std::uint64_t lookup_args[8] = {};
+        parent_lookup = raw_svc_zero(static_cast<std::uint64_t>(kProbeLinuxSyscall), lookup_args);
+    }
     const std::uint64_t parent_pid_after = static_cast<std::uint64_t>(::getpid());
 
     const ProbeReport& r = *report;
@@ -439,15 +463,27 @@ int main() {
           "NtProbeSvc ran once, validated all eight guest arguments and returned 0x57494E44");
 
     // --- parent isolation ---------------------------------------------------
-    const std::int64_t lookup_encoded = static_cast<std::int64_t>(parent_lookup.x0);
-    const bool parent_lookup_ok = parent_lookup.after_marker == kAfterSvcMarker &&
-                                  parent_lookup.x0 != kProbeResult && static_cast<std::uint64_t>(lookup_encoded) != kProbeResult &&
-                                  lookup_encoded <= -1 && lookup_encoded >= -4095;
-    check(parent_raw_pid.x0 == parent_pid && parent_raw_pid.after_marker == kAfterSvcMarker &&
-              parent_pid_after == parent_pid && parent_lookup_ok,
-          "parent untouched: raw svc #0 getpid() works; raw svc #0 with x8=18 reaches the kernel and returns a negative errno (no filter/handler)");
+    const bool parent_pid_ok = parent_raw_pid.x0 == parent_pid && parent_raw_pid.after_marker == kAfterSvcMarker &&
+                               parent_pid_after == parent_pid;
+    if (app_domain) {
+        // Android app processes inherit a zygote seccomp filter whose default
+        // action traps unlisted syscalls; the parent has no SIGSYS handler, so
+        // issuing raw svc x8=18 here would terminate the process. Only the
+        // allowed raw getpid() is checked; the child's trapped guest calls are
+        // verified by the checks above.
+        check(parent_pid_ok,
+              "app-domain parent: raw svc #0 getpid() works and pid is unchanged (raw x8=18 isolation probe skipped)");
+    } else {
+        const std::int64_t lookup_encoded = static_cast<std::int64_t>(parent_lookup.x0);
+        const bool parent_lookup_ok = parent_lookup.after_marker == kAfterSvcMarker &&
+                                      parent_lookup.x0 != kProbeResult && static_cast<std::uint64_t>(lookup_encoded) != kProbeResult &&
+                                      lookup_encoded <= -1 && lookup_encoded >= -4095;
+        check(parent_raw_pid.x0 == parent_pid && parent_raw_pid.after_marker == kAfterSvcMarker &&
+                  parent_pid_after == parent_pid && parent_lookup_ok,
+              "parent untouched: raw svc #0 getpid() works; raw svc #0 with x8=18 reaches the kernel and returns a negative errno (no filter/handler)");
+    }
 
-    print_report(r, binding, child_pid, reaped, timed_out, status, parent_pid, parent_raw_pid, parent_lookup);
+    print_report(r, binding, child_pid, reaped, timed_out, status, parent_pid, parent_raw_pid, parent_lookup, app_domain);
 
     if (failures == 0) {
         std::printf("ALL PASS (%d checks)\n", checks);

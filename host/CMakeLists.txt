@@ -41,4 +41,7 @@ target_compile_features(wnprobe PRIVATE cxx_std_20)
 target_compile_options(wnprobe PRIVATE -Wall -Wextra -Wpedantic -fPIE)
 # PIE executable: Android arm64 requires it, and Linux gets the same layout so
 # the probe exercises identical position-independent code on both targets.
-target_link_options(wnprobe PRIVATE -pie)
+# max-page-size=16384 makes every PT_LOAD p_align 16 KiB, which Android 15+
+# devices with 16 KiB pages require (and checks even for packaged native libs
+# extracted from the APK).
+target_link_options(wnprobe PRIVATE -pie "-Wl,-z,max-page-size=16384")

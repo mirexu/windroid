@@ -1,6 +1,7 @@
 # Build outputs
 /build/
 /build-*/
+/android/build/
 /out/
 *.obj
 *.o

@@ -1,0 +1,145 @@
+package dev.windroid.app;
+
+import android.content.Context;
+import android.os.Build;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Runs the packaged wnprobe executable as a child process of the app and
+ * captures its stdout. The executable is stored in the APK's native library
+ * directory as libwnprobe_exec.so so that Android extracts it as an
+ * executable file (app data directories are W^X-protected since Android 10).
+ */
+final class ProbeRunner {
+    static final String TAG = "WinDroidProbe";
+    static final String REPORT_FILE = "probe-report.txt";
+    private static final int TIMEOUT_SECONDS = 30;
+
+    static final class Result {
+        String output = "";
+        int exitCode = -1;
+        int checks = 0;
+        int failures = 0;
+        boolean passed = false;
+        long elapsedMs = 0;
+    }
+
+    private ProbeRunner() {
+    }
+
+    static Result run(Context context) {
+        final Result result = new Result();
+        final long startedAt = System.currentTimeMillis();
+        final StringBuilder log = new StringBuilder();
+        final File exe = new File(context.getApplicationInfo().nativeLibraryDir, "libwnprobe_exec.so");
+        log.append("$ ").append(exe.getAbsolutePath()).append('\n');
+        Log.i(TAG, "runner: exe=" + exe.getAbsolutePath() + " exists=" + exe.exists()
+                + " canExecute=" + exe.canExecute());
+
+        Process process = null;
+        try {
+            if (!exe.isFile()) {
+                throw new IOException("probe executable not found: " + exe.getAbsolutePath());
+            }
+            // --app-domain: the probe skips its parent-side raw syscall 18
+            // isolation step, because an app process inherits the zygote
+            // seccomp filter and has no SIGSYS handler installed in the parent.
+            ProcessBuilder builder = new ProcessBuilder(exe.getAbsolutePath(), "--app-domain");
+            builder.redirectErrorStream(true);
+            builder.directory(context.getFilesDir());
+            process = builder.start();
+            final Process running = process;
+            final StringBuilder captured = new StringBuilder();
+            Thread reader = new Thread(() -> {
+                try (BufferedReader in = new BufferedReader(
+                        new InputStreamReader(running.getInputStream(), StandardCharsets.UTF_8))) {
+                    char[] buffer = new char[4096];
+                    int count;
+                    while ((count = in.read(buffer)) >= 0) {
+                        captured.append(buffer, 0, count);
+                    }
+                } catch (IOException e) {
+                    captured.append("\n[runner] read failed: ").append(e).append('\n');
+                }
+            }, "windroid-probe-reader");
+            reader.setDaemon(true);
+            reader.start();
+
+            boolean finished = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+                captured.append("\n[runner] TIMEOUT after ").append(TIMEOUT_SECONDS).append("s\n");
+            }
+            reader.join(2000);
+            result.exitCode = finished && process.isAlive() == false ? process.exitValue() : -999;
+            log.append(captured);
+        } catch (Throwable t) {
+            result.exitCode = -1;
+            log.append("[runner] ").append(t).append('\n');
+            Log.e(TAG, "runner failed", t);
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
+        }
+
+        result.output = log.toString();
+        for (String line : result.output.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("[PASS] ")) {
+                result.checks++;
+            } else if (trimmed.startsWith("[FAIL] ")) {
+                result.checks++;
+                result.failures++;
+            }
+        }
+        result.passed = result.exitCode == 0 && result.checks > 0 && result.failures == 0
+                && result.output.contains("ALL PASS");
+        result.elapsedMs = System.currentTimeMillis() - startedAt;
+
+        for (String line : result.output.split("\n")) {
+            Log.i(TAG, line);
+        }
+        Log.i(TAG, String.format(Locale.US, "RESULT %s checks=%d failures=%d exit=%d elapsedMs=%d",
+                result.passed ? "PASS" : "FAIL", result.checks, result.failures, result.exitCode,
+                result.elapsedMs));
+        writeReport(context, result);
+        return result;
+    }
+
+    private static void writeReport(Context context, Result result) {
+        File report = new File(context.getFilesDir(), REPORT_FILE);
+        StringBuilder text = new StringBuilder();
+        text.append("WinDroid runtime probe report\n");
+        text.append("time=").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append('\n');
+        text.append("device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
+        text.append("android=").append(Build.VERSION.RELEASE).append(" api=").append(Build.VERSION.SDK_INT).append('\n');
+        text.append("abi=").append(Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown").append('\n');
+        text.append("kernel=").append(System.getProperty("os.version", "unknown")).append('\n');
+        text.append("package=").append(context.getPackageName()).append('\n');
+        text.append(String.format(Locale.US, "result=%s checks=%d failures=%d exit=%d elapsedMs=%d%n",
+                result.passed ? "PASS" : "FAIL", result.checks, result.failures, result.exitCode,
+                result.elapsedMs));
+        text.append("-----\n");
+        text.append(result.output);
+        try (OutputStreamWriter writer = new OutputStreamWriter(
+                new FileOutputStream(report, false), StandardCharsets.UTF_8)) {
+            writer.write(text.toString());
+        } catch (IOException e) {
+            Log.e(TAG, "cannot write " + report, e);
+        }
+    }
+}
