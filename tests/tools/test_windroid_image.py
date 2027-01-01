@@ -43,7 +43,9 @@ class ImageFixture(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         # Decoy files in the source tree must never enter the slim image.
-        (self.source / "Windows/System32/wow64.dll").write_bytes(b"not selected")
+        # Keep the decoy's spelling identical to the regression below so the
+        # fixture itself creates only one file on case-sensitive Linux hosts.
+        (self.source / "Windows/System32/WOW64.DLL").write_bytes(b"not selected")
         (self.source / "Windows/System32/en-US/kernelbase.dll.mui").write_bytes(
             b"also not selected"
         )
