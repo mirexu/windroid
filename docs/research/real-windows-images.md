@@ -78,7 +78,7 @@
 | `KernelBase.dll` | ok（`dll=1`） | 10 | 749 | `0x6e0000` | ok，7,208,960 字节 |
 | `cmd.exe` | ok（`dll=0`，入口 `0x9580`） | 10 | 282 | `0xc4000` | ok，802,816 字节 |
 
-这证明 `windroid_core` 的头部/节表/导出表/导入表解析与静态布局已能处理真实系统镜像的结构规模（18 节、2509 个命名导出、4 MiB+ 镜像）。**它不等于“原版 ntdll/cmd.exe 已经能运行”**：目前还没有 PEB/TEB、`KUSER_SHARED_DATA`、API Set/forwarder 解析、重定位应用、TLS/延迟导入、异常展开与真实的区段后备，也没有进入过 `ntdll` 入口。
+这证明 `windroid_core` 的头部/节表/导出表/导入表解析与静态布局已能处理真实系统镜像的结构规模（18 节、2509 个命名导出、4 MiB+ 镜像）。**它不等于“原版 ntdll/cmd.exe 已经能运行”**：当时还没有 PEB/TEB、`KUSER_SHARED_DATA`、API Set/forwarder 解析、重定位应用、TLS/延迟导入、异常展开与真实的区段后备，也没有进入过 `ntdll` 入口。**后续进展（v0.5.0）**：API Set、转发导出、基址重定位、延迟导入报告与 IAT 校验已由 `ApiSetMap`/`RealModuleLoader`/`wrealimage` 补上并在真实镜像上验证（见 §7）；PEB/TEB、`KUSER_SHARED_DATA`、TLS/异常/资源、真实区段后备与真实入口执行仍未实现。
 
 ## 4. 关键发现：真实桩不设置 `x8`
 
@@ -101,6 +101,8 @@
 
 **后续进展（2027-01-01，v0.4.0）**：已选择候选方向 1 并落地为 [ADR-0006](../adr/0006-gate-stub-rewrite.md)。`apply_gate_rewrites` 在**内存中**把真实 `ntdll.dll` 的 979 个服务槽（489 个唯一 SSN；`Nt*`/`Zw*` 别名共享槽位）改写为 `movz x8,#18; svc #ssn; ret` 门控桩；`host/wnrealntdll` 在 HONOR BKQ-AN00 App 域用真实 `ntdll.dll`（SHA-256 `60ef561645b50dce71ad0919dbbef3ad334a0489432cde718e75b73b558c7997`）验证 `requested=979 patched=979 skipped=0`，并由自制 `hello_real.exe` 经真实 `ntdll` 门控桩以 `NtCreateFile=0x55`、`NtWriteFile=0x8`、`NtClose=0xf`、`NtTerminateProcess=0x2c` 驱动 `NtKernel`，四阶段合计 65/65（[evidence](../evidence/)）。这解决了“真实桩不设 `x8`”在**ntdll 服务桩**上的门控问题，但仍未验证真实 Windows 程序（见 ADR-0006 的代价与限制）。
 
+**后续进展（2027-01-01，v0.5.0）**：静态加载路径（[ADR-0007](../adr/0007-real-image-static-loader.md)）已补上真实镜像的 API Set（`.apiset` v6、984 条目、版本回退、调用方感知二级重定向）、转发导出（限制深度/循环）、`IMAGE_REL_BASED_DIR64` 基址重定位与 IAT 修复校验。`wrealimage` 对 `cmd.exe` 闭包得到 5 个模块、2439 个导入全部修复、IAT 0 不匹配；`user32.dll`（9 模块、4296 导入）与 `win32u.dll` 闭包同样 PASS；真机 App 域第五阶段同样 PASS（五阶段 66/66，[evidence](../evidence/)）。这些都只是**静态加载验证**，不执行微软代码：入口执行仍需解决门控覆盖（`win32u` 的 1499 个桩、非服务桩函数）、PEB/TEB/`KUSER_SHARED_DATA`、TLS、异常分发与真实 NT 服务覆盖。
+
 ## 5. 工程化与测试
 
 - 新增 core 模块 `include/windroid/service_stub_scan.hpp` / `src/service_stub_scan.cpp`：`scan_service_stubs(const PeImage&)` 返回每个桩的名字、序号、RVA、SSN，以及 16 字节对齐/`ret`/零填充标志和统计（命名导出、桩数、唯一 SSN 数、SSN 范围、forwarder 数、非桩数）。
@@ -110,6 +112,7 @@
 
 ## 6. 下一步
 
-1. 为真实桩拦截方案写 ADR/RFC（门控槽位重写 vs 全程 trap），先做最小真机实验（映射真实 `ntdll` 的 `NtClose` 等单桩并调用）。
+1. ~~为真实桩拦截方案写 ADR/RFC~~ → 已完成（[ADR-0006](../adr/0006-gate-stub-rewrite.md)、[ADR-0007](../adr/0007-real-image-static-loader.md)）；剩余：把门控覆盖从 `ntdll` 16 字节服务槽扩展到 `win32u`/非服务桩函数与更广的原版调用方。
 2. 扩样本到更多 Windows 11 ARM64 build 与 24H2/25H2 等版本，验证 SSN 区间/冲突、导出集合变化与桩形态（CI 不含真实镜像，人工本地执行 `wrealinspect` 并更新派生元数据）。
-3. 准备 PEB/TEB、`KUSER_SHARED_DATA`、API Set/forwarder 与重定位，迈向加载真实 `ntdll.dll`；在此之前不宣称“真实 Windows 程序可运行”。
+3. ~~准备 API Set/forwarder 与重定位~~ → 已完成静态加载器（`ApiSetMap`/`RealModuleLoader`）；剩余：准备 PEB/TEB、`KUSER_SHARED_DATA`、TLS、异常/调试端口与真实 NT 服务覆盖，迈向执行真实 `ntdll.dll`/`cmd.exe` 入口；在此之前不宣称“真实 Windows 程序可运行”。
+4. 静态加载器后续：为 `wrealimage` 增加更多真实根与不确定性检查（保护视图、TLS 目录、控制流守卫等）、在 Android 真机上作为可选第五阶段持续保留；证据仅保存工具输出，不保存微软二进制。

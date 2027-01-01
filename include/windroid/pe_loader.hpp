@@ -85,6 +85,10 @@ public:
     std::uint32_t entry_point_rva() const noexcept { return entry_point_rva_; }
     bool is_dll() const noexcept { return (characteristics_ & kFileDll) != 0; }
     bool has_relocations() const noexcept { return relocation_rva_ != 0 && relocation_size_ != 0; }
+    std::uint32_t relocation_rva() const noexcept { return relocation_rva_; }
+    std::uint32_t relocation_size() const noexcept { return relocation_size_; }
+    std::uint32_t delay_import_rva() const noexcept { return delay_import_rva_; }
+    std::uint32_t delay_import_size() const noexcept { return delay_import_size_; }
     bool dynamic_base() const noexcept { return (dll_characteristics_ & kDynamicBase) != 0; }
     const std::vector<PeLoadSection>& sections() const noexcept { return sections_; }
     const std::vector<PeLoadImport>& imports() const noexcept { return imports_; }
@@ -129,6 +133,8 @@ private:
     std::uint32_t entry_point_rva_ = 0;
     std::uint32_t relocation_rva_ = 0;
     std::uint32_t relocation_size_ = 0;
+    std::uint32_t delay_import_rva_ = 0;
+    std::uint32_t delay_import_size_ = 0;
 };
 
 // Resolves one import to the address it should have in the loaded image.

@@ -1,4 +1,4 @@
-# WinDroid 原生主机探针 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll` 与便携扫描器 `wrealinspect`（`host/`）
+# WinDroid 原生主机探针 `wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll`、`wrealimage` 与便携扫描器 `wrealinspect`（`host/`）
 
 `wnprobe` 是第一个 **AArch64 Linux / Android arm64-v8a 用户态程序**，用来在真实内核上端到端验证 WinDroid 的 guest 系统调用路径：
 
@@ -12,7 +12,7 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
   → 记录“已越过 SVC”的标记 0x5A，确认返回地址正是 SVC 之后
 ```
 
-宿主目录包含四个探针的源码。根 `CMakeLists.txt` 通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
+宿主目录包含五个探针（`wnprobe`、`wnkernel`、`wnpe`、`wnrealntdll`）与两个任意宿主平台工具（`wrealimage`、`wrealinspect`）的源码。根 `CMakeLists.txt` 通过 `if (EXISTS host/CMakeLists.txt) add_subdirectory(host)` 引入本目录；`wnprobe` 链接根工程的 `windroid_core`（`SyscallTable`、`SvcTrap`、`TrapFrame`、PE 读取与 arm64 指令解码），不把测试 framework/引擎的任何代码编译进 host 目标（`tests/pe_fixture.hpp` 仅作纯头文件使用，等价于真实 `bind_image` 的 PE 服务导出表）。
 
 `wnkernel` 是第二个原生探针（v0.2.0 新增）：它**不 fork**，在同一个 AArch64 Linux / Android arm64-v8a 进程内自行安装 SIGSYS 处理器与 seccomp 过滤器，然后通过同一条 `svc → SECCOMP_RET_TRAP → SIGSYS` 链路驱动**真实 `NtKernel`**（`windroid_core` 的 26 个按名字注册的处理器），而不是 `wnprobe` 里的测试桩。详见下文 [§0](#0-wnkernel经真实-sigsys-链路驱动-ntkernel)。
 
@@ -20,7 +20,9 @@ raw `svc #0x1A2B`（x8 = Linux 探针调用号 18）
 
 `wnrealntdll` 是第四个原生探针（v0.4.0 新增）：它在同一进程内加载**用户自备的真实 Windows 11 ARM64 `ntdll.dll`**（`ntdll` 路径作为参数，默认 `/data/local/tmp/ntdll.dll`；无文件时输出 `SKIP` 并以 0 退出），把内存镜像中 979 个 16 字节 `svc #imm; ret` 槽改写为 `movz x8,#18; svc #ssn; ret` 门控桩（489 个唯一 SSN，`Nt*`/`Zw*` 别名共享槽位），按名字绑定 26 个 NT 服务，再映射并进入自制 `hello_real.exe`（`-DWINDROID_REAL_NTDLL` 构建，导入真实 `ntdll.dll` 的 4 个函数），由 guest 经真实、已改写的 `ntdll` 桩以 SSN `0x55/0x8/0xf/0x2c` 驱动 `NtKernel`。详见 [§0d](#0d-wnrealntdll真实-ntdlldll-的内存门控改写与-hello_realexe-执行) 与 [ADR-0006](../docs/adr/0006-gate-stub-rewrite.md)。
 
-> **当前状态（2027-01-01）**：本开发机是 Windows x64，不能直接运行 aarch64 ELF；四个探针的运行时行为均**已在真机 App 域实测通过**：GitHub Actions `ubuntu-24.04-arm`（Linux glibc）原生构建并运行 `wnprobe`、`wnkernel`、`wnpe` 与 `wnrealntdll`（CI 无微软样本时 `wnrealntdll` 干净 SKIP）；真机 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 上 `wnprobe` 以 `adb shell`（shell 域，14/14）和 **Android 探针 APK `dev.windroid.app`（普通 App 进程域）** 运行（v0.4.0 中四个探针合计 **65/65 `[PASS]`**、退出码 0：14 项链路 + 20 项内核 + 13 项 PE 执行 + 18 项真实 `ntdll.dll` 加载/门控调用；历史 v0.3.0 为 47/47）。App 域由 `--app-domain` 模式运行（App 进程继承的 zygote seccomp 策略会 trap Linux syscall 18，见 [§2](#2-探针调用矩阵与-14-项检查) 与 [§3.4](#34-android-真机运行shell-域与-app-域已验证)）；v0.4.0 原始报告见 [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)，v0.3.0 历史报告与截图见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt) 与 [`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。APK 中的四个原生探针均以 16 KiB 对齐链接（`-Wl,-z,max-page-size=16384`），APK 构建/签名/安装说明见 [`android/README.md`](../android/README.md)。本机仍验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 `wrealinspect` 已构建并用于真实镜像扫描，arm64 探针在 MSVC 根构建中被干净跳过；ELF / 反汇编检查。便携工具 `wrealinspect` 已对用户本机提供的真实 Windows 11 ARM64 build 26300.9457 镜像（`ntdll`/`win32u`/`kernel32`/`KernelBase`/`cmd.exe`，二进制不入库）完成只读结构扫描；详见 [§0c](#0c-wrealinspect真实-windows-arm64-镜像结构扫描) 与 [真实镜像验证](../docs/research/real-windows-images.md)。
+`wrealimage` 是 v0.5.0 新增的静态真实镜像加载工具（任意宿主平台可构建，不是 guest 执行器）：它把用户自备的真实 `cmd.exe` 及其 `apisetschema.dll` 导入闭包读入内存，用 `ApiSetMap` 与 `RealModuleLoader` 解析 API Set（v6，版本回退，调用方感知的二级重定向）、跟随转发导出、应用 `DIR64` 基址重定位、修复并校验 IAT；只做静态验证，不执行任何微软代码。详见 [§0e](#0e-wrealimage真实镜像静态加载验证api-set转发重定位与-iat)。当前 `windroid_core` 共有 **143 个宿主单元测试**通过（MSVC Release 与 Linux GCC/Clang CI）。
+
+> **当前状态（2027-01-01）**：本开发机是 Windows x64，不能直接运行 aarch64 ELF；四个运行时探针的行为均**已在真机 App 域实测通过**（`wrealimage` 为静态验证工具，在真机作为第五阶段运行）：GitHub Actions `ubuntu-24.04-arm`（Linux glibc）原生构建并运行 `wnprobe`、`wnkernel`、`wnpe` 与 `wnrealntdll`（CI 无微软样本时 `wnrealntdll` 干净 SKIP），并在所有平台构建 `wrealimage`、`wrealinspect`；真机 **HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）** 上 `wnprobe` 以 `adb shell`（shell 域，14/14）和 **Android 探针 APK `dev.windroid.app`（普通 App 进程域）** 运行（v0.5.0 中五阶段合计 **66/66**、退出码 0：14 项链路 + 20 项内核 + 13 项 PE 执行 + 18 项真实 `ntdll.dll` 加载/门控调用 + 1 项真实 `cmd.exe` 静态加载验证；历史 v0.4.0 为 65/65、v0.3.0 为 47/47）。App 域由 `--app-domain` 模式运行（App 进程继承的 zygote seccomp 策略会 trap Linux syscall 18，见 [§2](#2-探针调用矩阵与-14-项检查) 与 [§3.4](#34-android-真机运行shell-域与-app-域已验证)）；v0.5.0 原始报告见 [`docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt)，v0.4.0 历史报告见 [`docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt`](../docs/evidence/app-domain-real-ntdll-honor-bkq-an00.txt)，v0.3.0 历史报告与截图见 [`docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.txt) 与 [`.png`](../docs/evidence/app-domain-windroid-pe-honor-bkq-an00.png)。APK 中的五个原生探针均以 16 KiB 对齐链接（`-Wl,-z,max-page-size=16384`），APK 构建/签名/安装说明见 [`android/README.md`](../android/README.md)。本机仍验证：Android NDK 27.2 交叉编译 + 链接（root CMake + Ninja，arm64-v8a，PIE）；Windows MSVC 根构建中 `wrealinspect`、`wrealimage` 已构建并用于真实镜像验证，arm64 探针在 MSVC 根构建中被干净跳过；ELF / 反汇编检查。便携工具 `wrealinspect` 已对用户本机提供的真实 Windows 11 ARM64 build 26300.9457 镜像（`ntdll`/`win32u`/`kernel32`/`KernelBase`/`cmd.exe`，二进制不入库）完成只读结构扫描；`wrealimage` 已完成 `cmd.exe`/`user32.dll`/`win32u.dll` 闭包的静态加载验证；详见 [§0c](#0c-wrealinspect真实-windows-arm64-镜像结构扫描)、[§0e](#0e-wrealimage真实镜像静态加载验证api-set转发重定位与-iat) 与 [真实镜像验证](../docs/research/real-windows-images.md)。
 
 ---
 
@@ -56,6 +58,37 @@ cmake --build build-linux-arm64 --target wnrealntdll --parallel
 
 - 首轮真机 stage 4 失败于 `gate rewrite: requested=979 patched=489 skipped=490`：`Nt*`/`Zw*` 别名共享槽位，第一遍改写后第二遍把它们当作“非 `svc` 槽”跳过。`src/gate_stub.cpp` 修正为同轮内按“同 RVA + 同 SSN + 槽位已是该 SSN 的 16 字节门控桩”计为已改写，冲突 SSN 仍拒绝；`tests/test_gate_stub.cpp` 增加别名与冲突覆盖，115→127 项单测通过。
 - 边界（详见 [ADR-0006](../docs/adr/0006-gate-stub-rewrite.md)）：只改写 `ntdll.dll` 的 16 字节 `svc; ret; 零填充` 服务槽；不改写 `win32u.dll` 的 1499 个服务桩，不实现 API Set、PEB/TEB、`KUSER_SHARED_DATA`、重定位、完整导入/加载器或 Win32 子系统；自制 `hello_real.exe` 的 `_start` 在调用导入前预置 `x8=0xFFFF`，以实际证明门控由改写后的真实 `ntdll` 桩提供而非 guest 配合；未绑定的门控服务会进入 SIGSYS 并返回 `STATUS_NOT_IMPLEMENTED`，不是透明透传；真实 Windows 程序/系统进程尚未运行。
+
+---
+
+## 0e. `wrealimage`：真实镜像静态加载验证（API Set、转发、重定位与 IAT）
+
+`host/src/wrealimage.cpp` 是 v0.5.0 新增的任意宿主平台命令行工具（随 MSVC/NDK 根构建产出，不执行 guest 代码）；Android 探针 APK 中打包为 `lib/arm64-v8a/libwrealimage_exec.so`，作为第五阶段可选运行。它验证 `windroid_core` 新增的 `ApiSetMap`（`include/windroid/api_set.hpp`、`src/api_set.cpp`）与 `RealModuleLoader`（`include/windroid/real_loader.hpp`、`src/real_loader.cpp`），决策见 [ADR-0007](../docs/adr/0007-real-image-static-loader.md)。
+
+```sh
+# 任意宿主平台构建（根 CMake；Windows 为 build/host/Release/wrealimage.exe）
+cmake --build build --config Release --target wrealimage
+
+# 运行：System32 目录、根模块名；可选 --app-domain（Android App 兼容，被忽略）、--resolve-delay、--json
+wrealimage /path/to/System32 cmd.exe
+wrealimage --app-domain /path/to/System32 cmd.exe
+```
+
+加载流程：
+
+1. 解析 `apisetschema.dll` 的 `.apiset` 节（版本 6，明文 UTF-16LE 契约名与宿主名）；对每个导入库/转发目标做精确匹配，否则按同主/次版本且 build ≥ 请求值中的最小版本回退。
+2. 从根模块（要求可执行 PE32+ ARM64，如 `cmd.exe`）开始建立模块闭包：库名规范化为小写并补 `.dll`，经 API Set 映射选宿主，**调用方感知的二级重定向**在转发导出解析与导入解析中生效；在 System32 目录按需加载，缺失则报 `RealLoadError::ImageNotFound`，重复名字复用同一模块。
+3. 为每个模块分配基址并应用 `IMAGE_REL_BASED_DIR64` 基址重定位（首选基址冲突或被占用时按页对齐放置新基址并重定位，不可重定位且冲突时报 `ImageNotRelocatable`；跨模块指针一并按新基址修复）。
+4. 解析转发导出（支持 API Set 目标、模块名与导出名；限制最大深度并检测循环），修复每个 IAT 槽；`iat_slots_verified` 与 `iat_mismatches` 给出校验计数。
+5. 延迟导入默认只解析并报告（`delay_libraries`、`delay_symbols`、`unresolved_delay_api_sets`、`delay_libraries_resolved`）；`--resolve-delay` 会强制解析并加载延迟导入库。零符号的延迟导入描述符合法并按空项跳过（真实 `msvcp_win.dll`/`user32.dll` 中出现）。
+
+真实镜像验证（本机，用户自备 Windows 11 ARM64 build 26300.9457，二进制不入库）：
+
+- `cmd.exe`：`status=LOADED`，`api_set: entries=984`，模块 5 个（`cmd.exe`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`），总导入 2439、转发导入 60、最大转发深度 1、重定位模块 3 个 / 235250 条目、IAT 校验 2439 槽 0 不匹配；结果 PASS。`kernel32.dll` 因首选基址 `0x180000000` 冲突被重定位到 `0x10000450000`，`kernelbase.dll` 在 `0x100006e0000`。
+- `user32.dll`：`status=LOADED`，9 个模块、4296 个导入、106 个转发导入、重定位 8 个模块 / 248696 条目、IAT 4296 槽 0 不匹配；PASS。`win32u.dll` 闭包同样 PASS。原始输出见 `docs/evidence/real-image-loader-host.txt`、`real-image-loader-user32-host.txt`、`real-image-loader-win32u-host.txt`。
+- 真机 App 域（v0.5.0，HONOR BKQ-AN00，Android 17）：把用户自备的 6 个文件临时放入 App 私有 `files/system32/` 后，第五阶段 `libwrealimage_exec.so --app-domain files/system32 cmd.exe` 输出 `root: cmd.exe status: LOADED`、`modules: 5 total_imports: 2439 iat_slots_verified: 2439 iat_mismatches: 0`、`result: PASS`；五阶段合计 66/66（`docs/evidence/app-domain-real-image-loader-honor-bkq-an00.txt`），测试后已从设备移除真实样本。
+
+边界（如实声明）：只做静态加载、重定位与 IAT 修复/校验，**不执行任何真实 Windows 镜像代码**；不建立 PEB/TEB/`KUSER_SHARED_DATA`/TLS、不处理异常展开、资源、安全目录或 Win32 子系统，不修改磁盘文件；`--resolve-delay` 在缺少某些可选延迟 DLL（如 `winbrand.dll`）时会报告缺失而不是静默忽略；真实 `cmd.exe`/`kernel32.dll` 的入口点执行与运行时行为仍未验证。测试 `tests/test_api_set.cpp`、`tests/test_real_loader.cpp` 使用合成 PE/API Set 夹具覆盖 API Set 回退与多值重定向、多跳转发、循环与未解析目标、基址冲突重定位、IAT 校验、延迟导入与错误恢复；`tests/loader_fixture.hpp` 仅用于测试。
 
 ---
 

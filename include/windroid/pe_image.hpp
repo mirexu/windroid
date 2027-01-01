@@ -49,6 +49,10 @@ public:
     std::uint16_t machine() const noexcept { return machine_; }
     std::uint64_t image_base() const noexcept { return image_base_; }
     const std::vector<PeExport>& exports() const noexcept { return exports_; }
+    // Looks up a named export (exact, case-sensitive) or an ordinal exported
+    // through the export address table, including ordinals with no name.
+    std::optional<PeExport> find_export(std::string_view name) const;
+    std::optional<PeExport> find_export_by_ordinal(std::uint32_t ordinal) const;
     std::size_t section_count() const noexcept { return sections_.size(); }
     std::span<const std::byte> data() const noexcept { return data_; }
 
@@ -73,9 +77,13 @@ private:
     std::vector<std::byte> data_;
     std::vector<Section> sections_;
     std::vector<PeExport> exports_;
+    std::vector<std::uint32_t> function_rvas_;  // export address table, indexed by ordinal-base
     std::uint16_t machine_ = 0;
     std::uint64_t image_base_ = 0;
     std::uint32_t size_of_headers_ = 0;
+    std::uint32_t export_rva_ = 0;
+    std::uint32_t export_size_ = 0;
+    std::uint32_t ordinal_base_ = 0;
 };
 
 }  // namespace windroid

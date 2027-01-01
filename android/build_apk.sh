@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build the WinDroid probe APK without Gradle: Android SDK tools + JDK only.
 #
-# Steps: NDK cross-build of `wnprobe`, `wnkernel` and `wnpe` (arm64-v8a) -> javac ->
-# d8 -> aapt2 -> merge classes.dex and lib/arm64-v8a/lib{wnprobe,wnkernel,wnpe}_exec.so
+# Steps: NDK cross-build of `wnprobe`, `wnkernel`, `wnpe`, `wnrealntdll` and
+# `wrealimage` (arm64-v8a) -> javac ->
+# d8 -> aapt2 -> merge classes.dex and lib/arm64-v8a/lib{wnprobe,wnkernel,wnpe,wnrealntdll,wrealimage}_exec.so
 # -> zipalign -> apksigner (debug key). Works on Linux CI and in Git Bash on
 # Windows.
 #
@@ -130,10 +131,10 @@ log "configuring native probes (arm64-v8a, android-29, Release)"
     -DCMAKE_TOOLCHAIN_FILE="$(native_path "$NDK/build/cmake/android.toolchain.cmake")" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release -DWINDROID_BUILD_TESTS=OFF
-log "building wnprobe, wnkernel, wnpe and wnrealntdll"
-"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe wnkernel wnpe wnrealntdll --parallel
+log "building wnprobe, wnkernel, wnpe, wnrealntdll and wrealimage"
+"$CMAKE_BIN" --build "$(native_path "$OUT/native")" --target wnprobe wnkernel wnpe wnrealntdll wrealimage --parallel
 NATIVE_DIR="$OUT/native/host"
-for pair in "wnprobe:libwnprobe_exec.so" "wnkernel:libwnkernel_exec.so" "wnpe:libwnpe_exec.so" "wnrealntdll:libwnrealntdll_exec.so"; do
+for pair in "wnprobe:libwnprobe_exec.so" "wnkernel:libwnkernel_exec.so" "wnpe:libwnpe_exec.so" "wnrealntdll:libwnrealntdll_exec.so" "wrealimage:libwrealimage_exec.so"; do
     target="${pair%%:*}"
     libname="${pair#*:}"
     [ -f "$NATIVE_DIR/$target" ] || die "$target binary not produced at $NATIVE_DIR/$target"
@@ -172,7 +173,7 @@ rm -f "$RES_ZIP" "$BASE_APK"
     --manifest "$(native_path "$ROOT/android/AndroidManifest.xml")" \
     -I "$(native_path "$ANDROID_JAR")" \
     --min-sdk-version 29 --target-sdk-version 34 \
-    --version-code 4 --version-name 0.4.0 \
+    --version-code 5 --version-name 0.5.0 \
     "$(native_path "$RES_ZIP")"
 
 # ---------------------------------------------------------------- assemble APK
@@ -186,12 +187,13 @@ log "packaging APK"
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnkernel_exec.so")" \
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnpe_exec.so")" \
     "$(native_path "$OUT/package/lib/arm64-v8a/libwnrealntdll_exec.so")" \
+    "$(native_path "$OUT/package/lib/arm64-v8a/libwrealimage_exec.so")" \
     "$(native_path "$UNSIGNED_APK")" <<'PY'
 import os
 import sys
 import zipfile
 
-base_apk, dex_dir, wnprobe_lib, wnkernel_lib, wnpe_lib, wnrealntdll_lib, out_apk = sys.argv[1:8]
+base_apk, dex_dir, wnprobe_lib, wnkernel_lib, wnpe_lib, wnrealntdll_lib, wrealimage_lib, out_apk = sys.argv[1:9]
 with zipfile.ZipFile(base_apk, "r") as src, zipfile.ZipFile(out_apk, "w", zipfile.ZIP_DEFLATED) as dst:
     for item in src.infolist():
         data = src.read(item.filename)
@@ -204,6 +206,8 @@ with zipfile.ZipFile(base_apk, "r") as src, zipfile.ZipFile(out_apk, "w", zipfil
     dst.write(wnpe_lib, "lib/arm64-v8a/libwnpe_exec.so", compress_type=zipfile.ZIP_STORED)
     # wnrealntdll embeds no Microsoft binary: it reads the user's ntdll.dll path.
     dst.write(wnrealntdll_lib, "lib/arm64-v8a/libwnrealntdll_exec.so", compress_type=zipfile.ZIP_STORED)
+    # wrealimage embeds no Microsoft binary: it reads a user-supplied directory.
+    dst.write(wrealimage_lib, "lib/arm64-v8a/libwrealimage_exec.so", compress_type=zipfile.ZIP_STORED)
 print("packaged:", out_apk)
 PY
 

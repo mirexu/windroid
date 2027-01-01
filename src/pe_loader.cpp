@@ -10,8 +10,8 @@ namespace {
 constexpr std::uint32_t kSectionHeaderSize = 40u;
 constexpr std::uint32_t kOptionalHeaderMinSize = 112u;
 constexpr std::uint32_t kMaxSections = 96u;
-constexpr std::uint32_t kMaxImportDescriptors = 64u;
-constexpr std::size_t kMaxImports = 1024u;
+constexpr std::uint32_t kMaxImportDescriptors = 512u;
+constexpr std::size_t kMaxImports = 65536u;
 constexpr std::size_t kMaxDllName = 256u;
 constexpr std::size_t kMaxSymbolName = 256u;
 constexpr std::uint64_t kMaxImageSize = 0x40000000ull;  // 1 GiB sanity limit
@@ -26,6 +26,7 @@ enum : std::uint32_t {
 constexpr std::uint32_t kImportDirectoryIndex = 1u;
 constexpr std::uint32_t kImportDescriptorSize = 20u;
 constexpr std::uint32_t kBaseRelocDirectoryIndex = 5u;
+constexpr std::uint32_t kDelayImportDirectoryIndex = 13u;
 constexpr std::uint64_t kOrdinalFlag = 0x8000000000000000ull;
 
 std::uint16_t read_le16(std::span<const std::byte> bytes, std::size_t offset) noexcept {
@@ -357,6 +358,11 @@ std::optional<PeExecutable> PeExecutable::parse(std::span<const std::byte> bytes
     directory_rva(kBaseRelocDirectoryIndex, reloc_rva, reloc_size);
     image.relocation_rva_ = reloc_rva;
     image.relocation_size_ = reloc_size;
+    std::uint32_t delay_rva = 0;
+    std::uint32_t delay_size = 0;
+    directory_rva(kDelayImportDirectoryIndex, delay_rva, delay_size);
+    image.delay_import_rva_ = delay_rva;
+    image.delay_import_size_ = delay_size;
 
     image.sections_.reserve(number_of_sections);
     for (std::uint16_t i = 0; i < number_of_sections; ++i) {

@@ -2,6 +2,39 @@
 
 这里保存 WinDroid 探针在真实 Android 设备上的原始运行结果，供复查与回归对比。
 
+## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.5.0（五阶段，含真实 `cmd.exe` 静态加载验证，66/66）
+
+| 项目 | 值 |
+| --- | --- |
+| 设备 | HONOR `BKQ-AN00`（`ro.product.model=BKQ_AN00`，`ro.product.device=HNBKQS`） |
+| 系统 | Android 17 / API 37，arm64-v8a，build type `user`、`ro.debuggable=0` |
+| 内核 | `6.12.81-android16-6-g890797cbdad4-abogki586174351-4k` |
+| 测试包 | `dev.windroid.app`（debug 签名，minSdk 29 / targetSdk 34，versionCode 5 / versionName 0.5.0，APK 20,460,392 字节，SHA-256 `559ae70dbfa07694a4e04cb37b2e83c8bf0f35ec8f2e4ba6790a52111011e373`，五个原生库均 16 KiB 页对齐） |
+| 真实样本 | 用户自备的 Windows 11 Pro China Only ARM64 build 26300.9457：`cmd.exe`（549,888 字节）、`apisetschema.dll`（183,808）、`ucrtbase.dll`（2,266,592）、`ntdll.dll`（4,359,168）、`kernelbase.dll`（7,185,240）、`kernel32.dll`（1,472,296），仅在真机测试时临时放入 App 私有 `files/ntdll.dll` 与 `files/system32/`，**不入库、不随 APK 分发，测试后已从设备移除** |
+| 运行方式 | 安装 APK 后启动 App：普通应用进程内依次运行 `libwnprobe_exec.so`（14 项）、`libwnkernel_exec.so`（20 项）、`libwnpe_exec.so`（13 项）、`libwnrealntdll_exec.so`（18 项）与 `libwrealimage_exec.so`（1 项静态加载结果） |
+| 结果 | **`result=PASS checks=66 failures=0 exit=0 elapsedMs=512`；stage 1 `ALL PASS (14 checks)`；stage 2 `ALL PASS (20 checks)`；stage 3 `ALL PASS (13 checks)`；stage 4 `ALL PASS (18 checks)`；stage 5 `root: cmd.exe status: LOADED`、`result: PASS`** |
+
+文件：
+
+- [`app-domain-real-image-loader-honor-bkq-an00.txt`](app-domain-real-image-loader-honor-bkq-an00.txt)：`adb exec-out run-as dev.windroid.app cat files/probe-report.txt` 取回的完整原始报告（2027-01-01 12:07:37）。第五阶段关键实际输出行：
+  - `==== stage 5/5: wrealimage - optional user-supplied Windows System32 dir: static API Set / forwarder / relocation / IAT loader validation (no Windows code executed) ====`
+  - `api_set: entries=984 api_set_hosts=4 api_set_import_libraries=112`（真实 `apisetschema.dll` v6 表，含版本回退与调用方感知的二级重定向）
+  - `root: cmd.exe  status: LOADED`
+  - `modules: 5  total_imports: 2439  forwarders_followed: 60  forwarded_imports: 60  max_forwarder_depth: 1`
+  - `relocated_modules: 3  relocation_entries: 235250`、`iat_slots_verified: 2439  iat_mismatches: 0`
+  - `delay_libraries: 64  delay_symbols: 267  delay_libraries_resolved: 0  unresolved_delay_api_sets: 1`（延迟导入默认只解析报告，不强制加载）
+  - `result: PASS (static load, IAT patch and verification only; no Windows code was executed)`
+- 说明：本次设备处于锁屏状态，`am start` 仍将 Activity 置于前台运行并产出报告，但无法采集可读的 App 界面截图；v0.5.0 的真机权威证据是上述原始文本报告。设备上临时放入的 `files/system32/` 与 `/data/local/tmp/windroid-sys32` 已删除；此前的 `files/ntdll.dll` 仍在 App 私有目录中（仅本机调试）。APK 内不含任何微软二进制；缺少 `files/system32/cmd.exe` 时 stage 5 输出 `SKIP` 并以 0 退出（前四阶段 65 项或仅前三阶段 47 项）。
+- `host/src/wrealimage.cpp` 支持可选的 `--app-domain` 首参数以与其它探针一致；`android/build_apk.sh` 将其作为第五个原生库打包，`MainActivity` 显示 v0.5.0、五个阶段与五阶段探针输出。实现与决策见 [ADR-0007](../adr/0007-real-image-static-loader.md)；代码 `include/windroid/api_set.hpp`、`src/api_set.cpp`、`include/windroid/real_loader.hpp`、`src/real_loader.cpp`、`host/src/wrealimage.cpp`。
+
+## 2027-01-01 · 宿主侧真实镜像静态加载验证（非真机、非执行证据）
+
+- 工具：`host/wrealimage`（任意宿主平台可构建，不执行 guest 代码），对用户本机提供的 Windows 11 ARM64 build 26300.9457 `System32` 目录做静态加载。
+- [`real-image-loader-host.txt`](real-image-loader-host.txt)：`cmd.exe` 闭包。`status=LOADED`，984 条 API Set、5 个模块（`cmd.exe`、`ucrtbase.dll`、`ntdll.dll`、`kernelbase.dll`、`kernel32.dll`，后两者因首选基址 `0x180000000` 冲突被重定位到不同基址），总导入 2439、转发导入 60、最大转发深度 1、重定位模块 3 个 / 条目 235250、IAT 校验 2439 槽 0 不匹配；延迟导入 64 个库 / 267 个符号。`result: PASS`.
+- [`real-image-loader-win32u-host.txt`](real-image-loader-win32u-host.txt)：`win32u.dll` 闭包，`status=LOADED`，`result: PASS`.
+- [`real-image-loader-user32-host.txt`](real-image-loader-user32-host.txt)：`user32.dll` 闭包，9 个模块、4296 个导入、106 个转发导入、最大转发深度 1、重定位 8 个模块 / 248696 条目、IAT 4296 槽 0 不匹配；`result: PASS`.
+- 这些输出证明真实 `cmd.exe`/`user32.dll`/`win32u.dll` 的导入闭包可以被解析、重定位并修复 IAT；**不等于真实 Windows 程序已可执行**。样本二进制不入库。
+
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.4.0（真实 `ntdll.dll` 加载、内存门控改写与自制 `hello_real.exe` 执行，65/65）
 
 | 项目 | 值 |
@@ -111,13 +144,21 @@ adb uninstall dev.windroid.app 2>/dev/null
 adb install android/build/WinDroid-probe-debug.apk
 adb shell am start -n dev.windroid.app/.MainActivity
 
-# 3) 取回报告（等待几秒让各阶段运行完毕；有用户自备 ntdll.dll 时期望 result=PASS checks=65 failures=0 exit=0，否则 checks=47 且 stage 4 为 SKIP）
+# 3) 取回报告（v0.5.0：五个阶段都具备条件时期望 result=PASS checks=66 failures=0 exit=0；缺少可选样本时 stage 4/5 为 SKIP 且 checks 相应为 47 或 65）
 adb shell run-as dev.windroid.app cat files/probe-report.txt
 adb exec-out run-as dev.windroid.app cat files/probe-report.txt > probe-report.txt
 
 # 3b) （可选，仅本机调试）把用户自备的真实 Windows 11 ARM64 ntdll.dll 放入 App 私有目录；样本不入库、不随 APK 分发
 adb push ntdll.dll /data/local/tmp/ntdll.dll
 adb shell "cat /data/local/tmp/ntdll.dll | run-as dev.windroid.app sh -c 'cat > files/ntdll.dll'"
+
+# 3c) （可选，仅本机调试）把用户自备的真实 System32 子集放入 App 私有 files/system32/，供第五阶段 wrealimage 静态加载
+#     需要 cmd.exe、apisetschema.dll、ucrtbase.dll、ntdll.dll、kernelbase.dll、kernel32.dll；样本不入库、不随 APK 分发
+adb shell "run-as dev.windroid.app mkdir -p files/system32"
+for f in cmd.exe apisetschema.dll ucrtbase.dll ntdll.dll kernelbase.dll kernel32.dll; do
+  adb push "$f" "/data/local/tmp/$f" >/dev/null
+  adb shell "run-as dev.windroid.app sh -c 'cat /data/local/tmp/$f > files/system32/$f'"
+done
 ```
 
 ## 同一设备的其它已验证路径
@@ -130,4 +171,5 @@ adb shell "cat /data/local/tmp/ntdll.dll | run-as dev.windroid.app sh -c 'cat > 
 
 - 应用进程继承 zygote 的 seccomp 策略：在 HONOR Android 17 上，未装 SIGSYS 处理器时父进程的 raw `svc #0` x8=18 被 `SECCOMP_RET_TRAP` 终止（Java 侧 `exit=159`），所以 App 模式使用 `--app-domain` 跳过父进程该隔离探测，14 项检查中第 14 项相应变为确认父进程 `getpid()` 正常。其它机型/Android 版本/OEM 的策略可能不同，欢迎提交兼容性矩阵报告。
 - 证据证明**探针链路**（`svc` → seccomp/SIGSYS → `SvcTrap` → 用户态处理器 → 寄存器写回）与 **`wnkernel` 驱动的 `NtKernel` 核心服务**在普通 App 进程内可运行；v0.4.0 进一步证明真实 `ntdll.dll` 的 979 个服务槽可在内存中被门控改写（489 个唯一 SSN，别名共享槽位）并由自制 `hello_real.exe` 调用真实 `ntdll` 门控桩驱动 `NtKernel`。但这**不代表**已实现真实 Windows 程序/系统进程、`win32u`/Win32 子系统、PEB/TEB 或完整加载器；`wnkernel`/`wnpe` 的绑定仍基于合成 PE 镜像，`wnrealntdll` 的 guest 仍是自制 PE。
-- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；v0.4.0 判定以 `result=PASS`、`checks=65`、`failures=0`、`exit=0` 及四个阶段的 `ALL PASS` 为准（未提供真实 `ntdll.dll` 时为 47/47 + SKIP）；v0.2.0 历史证据以 `checks=34` 为准；v0.1.0 历史证据以 `checks=14` 为准。
+- 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；v0.5.0 判定以 `result=PASS`、`checks=66`、`failures=0`、`exit=0`、前四阶段 `ALL PASS` 与第五阶段 `result: PASS` 为准（缺少真实 `ntdll.dll` 时为 47/47 + SKIP；有 `ntdll.dll` 但缺 `system32/` 时为 65/65 + SKIP）；v0.4.0 历史证据以 `checks=65` 为准，v0.2.0 以 `checks=34` 为准，v0.1.0 以 `checks=14` 为准。
+- v0.5.0 新增的真实镜像静态加载器（`RealModuleLoader`）只做解析、重定位和 IAT 修复校验，**不执行任何真实 Windows 镜像的代码**；真实 `cmd.exe`/`kernel32.dll`/`win32u.dll` 的可执行性、PEB/TEB、`KUSER_SHARED_DATA`、完整运行时加载器与 Win32 子系统仍未实现。

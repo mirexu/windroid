@@ -204,6 +204,18 @@ std::optional<PeImage> PeImage::parse(std::span<const std::byte> bytes, PeError*
     if (number_of_functions > kMaxExports || number_of_names > kMaxExports) {
         return fail(PeError::BadExportTable);
     }
+    image.export_rva_ = export_rva;
+    image.export_size_ = export_size;
+    image.ordinal_base_ = ordinal_base;
+    image.function_rvas_.resize(number_of_functions);
+    for (std::uint32_t i = 0; i < number_of_functions; ++i) {
+        const std::uint64_t function_slot =
+            static_cast<std::uint64_t>(address_of_functions) + static_cast<std::uint64_t>(i) * 4u;
+        if (function_slot > 0xFFFFFFFFu ||
+            !read_u32_rva(static_cast<std::uint32_t>(function_slot), image.function_rvas_[i])) {
+            return fail(PeError::BadExportTable);
+        }
+    }
     if (number_of_names == 0) {
         return image;
     }
@@ -229,11 +241,7 @@ std::optional<PeImage> PeImage::parse(std::span<const std::byte> bytes, PeError*
         if (ordinal_index >= number_of_functions) {
             return fail(PeError::BadExportTable);
         }
-        const std::uint64_t function_slot =
-            static_cast<std::uint64_t>(address_of_functions) + static_cast<std::uint64_t>(ordinal_index) * 4u;
-        if (function_slot > 0xFFFFFFFFu || !read_u32_rva(static_cast<std::uint32_t>(function_slot), function_rva)) {
-            return fail(PeError::BadExportTable);
-        }
+        function_rva = image.function_rvas_[ordinal_index];
         PeExport entry;
         if (!read_string_rva(name_rva, entry.name)) {
             return fail(PeError::BadExportTable);
@@ -251,6 +259,36 @@ std::optional<PeImage> PeImage::parse(std::span<const std::byte> bytes, PeError*
         image.exports_.push_back(std::move(entry));
     }
     return image;
+}
+
+std::optional<PeExport> PeImage::find_export(std::string_view name) const {
+    for (const PeExport& entry : exports_) {
+        if (entry.name == name) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<PeExport> PeImage::find_export_by_ordinal(std::uint32_t ordinal) const {
+    if (ordinal < ordinal_base_) {
+        return std::nullopt;
+    }
+    const std::uint64_t index = static_cast<std::uint64_t>(ordinal) - ordinal_base_;
+    if (index >= function_rvas_.size()) {
+        return std::nullopt;
+    }
+    const std::uint32_t rva = function_rvas_[static_cast<std::size_t>(index)];
+    if (rva == 0) {
+        return std::nullopt;  // unused ordinal slot
+    }
+    PeExport entry;
+    entry.ordinal = ordinal;
+    entry.rva = rva;
+    entry.forwarder = export_size_ != 0 && rva >= export_rva_ &&
+                      static_cast<std::uint64_t>(rva) <
+                          static_cast<std::uint64_t>(export_rva_) + export_size_;
+    return entry;
 }
 
 std::optional<std::size_t> PeImage::rva_to_offset(std::uint32_t rva) const noexcept {

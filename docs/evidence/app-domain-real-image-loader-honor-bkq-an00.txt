@@ -1,0 +1,140 @@
+WinDroid runtime probe report
+time=2027-01-01 12:07:37
+device=HONOR BKQ-AN00
+android=17 api=37
+abi=arm64-v8a
+kernel=6.12.81-android16-6-g890797cbdad4-abogki586174351-4k
+package=dev.windroid.app
+result=PASS checks=66 failures=0 exit=0 elapsedMs=512
+-----
+==== stage 1/5: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame ====
+$ /data/app/~~SjC-28Tj3O32o5vIXmIt6g==/dev.windroid.app-IAfRlhiZhTt4H-btVpWpjQ==/lib/arm64/libwnprobe_exec.so --app-domain
+wnprobe: arm64 seccomp/SIGSYS guest-syscall probe (WinDroid host prototype)
+[INFO] mode: app-domain (parent raw svc #0 x8=18 isolation probe skipped; inherited seccomp may trap it before a handler is installed)
+[INFO] config: Linux syscall nr=18 (__NR_lookup_dcookie); guest SSN 0x1a2b bound to NtProbeSvc, 0x1a2c unbound; x0..x7 = 0x0123456789abcdef 0x1111111111111111 ... 0x7777777777777777; expected x0=0x57494e44 / 0xc0000002
+wnprobe: child raw svc #0 write(1, ...) under filter
+[PASS] NtProbeSvc bound to SSN 0x1A2B from the synthetic ntdll.dll service stub; 0x1A2C left unbound
+[PASS] child exited normally with status 0 (child self-checks and seccomp setup succeeded)
+[PASS] child: raw svc #0 getpid() and libc getpid() return the forked pid (filter allows by syscall number)
+[PASS] child: control svc #0x1A2B with x8=__NR_getpid is allowed and returns the pid (seccomp matches x8 only)
+[PASS] child: raw svc #0 write(1, ...) under the filter returns the written byte count
+[PASS] child: guest svc #0x1A2B returns NtProbeSvc's 0x57494E44 in x0 and resumes at the instruction after the SVC
+[PASS] child: unbound svc #0x1A2C returns STATUS_NOT_IMPLEMENTED in x0 and resumes at the instruction after the SVC
+[PASS] SIGSYS handler entered exactly twice (probe + unbound); SYS_SECCOMP siginfo for syscall 18; no locate failures/overflow
+[PASS] SIGSYS handler ran on the dedicated alternate signal stack (sa_flags = SA_SIGINFO|SA_ONSTACK; sigaltstack)
+[PASS] probe trap: seccomp siginfo for syscall 18; SVC word found at the guest's own svc_pc; restored pc = svc_pc+4; x0 = 0x57494E44
+[PASS] unbound trap: no bound entry, STATUS_NOT_IMPLEMENTED written to x0, restored pc = svc_pc+4
+[PASS] trace sink got exactly one record: unbound SSN 0x1A2C at trace.pc = svc_pc, x0..x7 forwarded, no trace for the handled result
+[PASS] NtProbeSvc ran once, validated all eight guest arguments and returned 0x57494E44
+[PASS] app-domain parent: raw svc #0 getpid() works and pid is unchanged (raw x8=18 isolation probe skipped)
+[INFO] binding: parse_ok=1 handlers=1 bound=1 bind_report{bound=1 already_bound=0 ignored=0} issues=0 probe_entry=0x1a2b probe_resolves=1 unbound_ssn_free=1
+[INFO] child: pid=17570 reaped=1 timed_out=0 exit_code=0 term_signal=0 stage=10 (10=done)
+[INFO] child: raw_getpid=17570 libc_getpid=17570 control_svc_probe_imm_x8_getpid=17570 raw_write_ret=53/53
+[INFO] child guest result: probe x0=0x0000000057494e44 after=0x5a svc_pc=0x577c9cb034 | unbound x0=0x00000000c0000002 after=0x5a svc_pc=0x577c9cb084
+[INFO] handler: invocations=2 records=2 record_overflow=0 altstack_hits=2 bad_siginfo=0 unexpected_syscall=0 locate_failures=0
+[INFO] record[0]: raw_pc=0x577c9cb038 (svc_pc+4) si_call_addr=0x577c9cb038 (svc_pc+4) si_syscall=18 si_code=1 si_errno=0 | svc_pc=0x577c9cb034 insn=0xd4034561 ssn=0x1a2b via=si_call_addr-4 | restored_pc=svc_pc+4=1 result=0x57494e44 dispatched=1 bound=1 altstack=1
+[INFO] record[1]: raw_pc=0x577c9cb088 (svc_pc+4) si_call_addr=0x577c9cb088 (svc_pc+4) si_syscall=18 si_code=1 si_errno=0 | svc_pc=0x577c9cb084 insn=0xd4034581 ssn=0x1a2c via=si_call_addr-4 | restored_pc=svc_pc+4=1 result=0xc0000002 dispatched=0 bound=0 altstack=1
+[INFO] trace: count=1 overflow=0 probe_handler{calls=1 bad_args=0 result=0x57494e44}
+[INFO] trace[0]: pc=0x577c9cb084 service=0x1a2c bound=0 implemented=0 result=0xc0000002 module='' name='' args[0..7]={0x123456789abcdef,0x1111111111111111,0x2222222222222222,0x3333333333333333,0x4444444444444444,0x5555555555555555,0x6666666666666666,0x7777777777777777}
+[INFO] parent: pid=17567 raw_getpid=17567 after=0x5a raw_svc#0_x8=18 probe skipped (app-domain mode: inherited seccomp may trap it)
+ALL PASS (14 checks)
+==== stage 2/5: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose) ====
+$ /data/app/~~SjC-28Tj3O32o5vIXmIt6g==/dev.windroid.app-IAfRlhiZhTt4H-btVpWpjQ==/lib/arm64/libwnkernel_exec.so --app-domain
+wnkernel: WinDroid user-mode NT kernel probe (arm64, real SIGSYS path)
+[INFO] host page size=4096, trapping Linux syscall nr=18 via seccomp SIGSYS
+[PASS] bind 13 NT services by name from synthetic PE export stubs (handler_count=26, unbound SSN free)
+[INFO] installed in-process seccomp filter: TRAP only Linux syscall nr=18
+[PASS] NtQuerySystemInformation: SYSTEM_BASIC_INFORMATION reports host page size and model limits
+[PASS] NtAllocateVirtualMemory: reserve+commit 0x8500 bytes, base granularity-aligned, size page-rounded
+[PASS] NtQueryVirtualMemory: MEMORY_BASIC_INFORMATION matches the committed region
+[PASS] NtProtectVirtualMemory: PAGE_READWRITE -> PAGE_READONLY, old protection returned
+[PASS] NtFreeVirtualMemory: MEM_RELEASE frees the allocation (query now reports RegionState::Free)
+[PASS] NtCreateEvent: manual-reset event handle issued by ObjectManager
+[PASS] NtSetEvent: previous state was non-signaled (0)
+[PASS] NtWaitForSingleObject: signaled event completes with zero timeout
+[PASS] NtClose(event): unified kernel close removes the handle; stale close rejected
+[PASS] NtCreateSection: pagefile-backed section created in the section handle range
+[PASS] NtClose(section): section handle closed; query and stale close rejected
+[PASS] NtCreateFile: CreateOptions/Ea extended arguments read from frame.sp set by the real SIGSYS frame
+[PASS] NtReadFile: reads 5 bytes "hello" from memory-backed C:\hello.txt
+[PASS] NtClose(file): file handle closed; stale close rejected
+[PASS] unbound SSN 0x1A2C: STATUS_NOT_IMPLEMENTED returned and traced (no crash)
+[PASS] error path: NtClose(0xDEADBEEF) returns STATUS_INVALID_HANDLE
+[PASS] NtTerminateProcess: current process termination flag raised with exit status 42
+[PASS] all 21 guest svc instructions trapped, dispatched and resumed after svc+4
+[PASS] SIGSYS handler ran on the 64 KiB alternate signal stack for all invocations
+ALL PASS (20 checks)
+==== stage 3/5: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output) ====
+$ /data/app/~~SjC-28Tj3O32o5vIXmIt6g==/dev.windroid.app-IAfRlhiZhTt4H-btVpWpjQ==/lib/arm64/libwnpe_exec.so --app-domain
+wnpe: load and execute an ARM64 PE32+ through the WinDroid NT kernel
+[INFO] host page size=4096, Linux trap nr=18 (seccomp SIGSYS)
+[PASS] bind NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess by name from synthetic ntdll.dll exports
+[PASS] AddressSpace records the RX ntdll.dll image at its guest base
+[PASS] hello.exe parses as ARM64 PE32+ (PeExecutable::parse)
+[PASS] hello.exe sections laid out at RVAs (SizeOfImage bytes, 4 named imports expected)
+[PASS] AddressSpace records hello.exe as an RX MEM_IMAGE allocation
+[PASS] resolve_imports patches all 4 IAT slots with synthetic ntdll export addresses
+[PASS] guest IAT entries hold ntdll_base + export RVA (as Windows loader would)
+[PASS] install SIGSYS service handler and SIGSEGV/SIGILL/SIGBUS/SIGABRT crash handlers
+[INFO] entering hello.exe at 0x140001000 (image base 0x140000000), ntdll base 0x180000000
+[INFO] guest terminated via NtTerminateProcess (returned=0x0, invocations=4, events=4)
+[INFO] event[0]: ssn=0x69 result=0x00000000
+[INFO] event[1]: ssn=0x6d result=0x00000000
+[INFO] event[2]: ssn=0x6b result=0x00000000
+[INFO] event[3]: ssn=0x6c result=0x00000000
+[INFO] kernel termination=1 exit_status=0x00000000
+[PASS] guest executed without SIGSEGV/SIGILL/SIGBUS/SIGABRT
+[PASS] guest reached NtTerminateProcess(CurrentProcess, 0); kernel termination requested, exit status 0
+[PASS] guest called NtCreateFile(0x69) -> NtWriteFile(0x6D) -> NtClose(0x6B) -> NtTerminateProcess(0x6C), all STATUS_SUCCESS
+[PASS] all 4 guest svc traps dispatched/resumed correctly on the 64 KiB alternate signal stack
+[PASS] C:\windroid-hello.txt contains the 33-byte message written by the PE guest
+ALL PASS (13 checks)
+==== stage 4/5: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run ====
+$ /data/app/~~SjC-28Tj3O32o5vIXmIt6g==/dev.windroid.app-IAfRlhiZhTt4H-btVpWpjQ==/lib/arm64/libwnrealntdll_exec.so --app-domain /data/user/0/dev.windroid.app/files/ntdll.dll
+wnrealntdll: load and run with a user-supplied ARM64 ntdll.dll
+[INFO] host page size=4096, ntdll bytes=4359168
+[PASS] user-supplied ntdll.dll parses as ARM64 PE32+ (PeImage + PeExecutable)
+[INFO] exports named=2509 svc_stubs=979 aligned=979 returning=979 zero_padded=979 unique_ssn=489
+[PASS] every ntdll syscall stub has the 16-byte aligned svc/ret/zero shape
+[PASS] real ntdll exports NtCreateFile/NtWriteFile/NtClose/NtTerminateProcess stubs
+[INFO] real SSNs: NtCreateFile=0x55 NtWriteFile=0x8 NtClose=0xf NtTerminateProcess=0x2c
+[PASS] memory backend creates C:\windroid-hello.txt for FILE_OVERWRITE_IF
+[INFO] bind: bound=26 issues=0 handlers=26
+[PASS] bind all 26 implemented NT services by export name with real PE-derived SSNs
+[PASS] real ntdll.dll sections laid out at their RVAs (SizeOfImage bytes)
+[INFO] gate rewrite: requested=979 patched=979 skipped=0
+[PASS] rewrite every real ntdll syscall stub in memory to movz x8,#18; svc #ssn; ret
+[PASS] AddressSpace records the rewritten RX ntdll.dll image and its mapped stubs have gate shape
+[PASS] hello_real.exe (sets x8=0xFFFF before imported calls) parses as ARM64 PE32+
+[PASS] hello_real.exe sections laid out at RVAs (SizeOfImage bytes, 4 named imports)
+[PASS] resolve_imports patches all 4 IAT slots with real ntdll export addresses
+[PASS] AddressSpace records hello_real.exe as an RX MEM_IMAGE allocation
+[PASS] install SIGSYS service handler and SIGSEGV/SIGILL/SIGBUS/SIGABRT crash handlers
+[INFO] entering hello_real.exe at 0x140001000, real ntdll base 0x180000000
+[INFO] guest terminated via NtTerminateProcess (returned=0x0, invocations=4, events=4)
+[INFO] event[0]: ssn=0x55 result=0x00000000
+[INFO] event[1]: ssn=0x8 result=0x00000000
+[INFO] event[2]: ssn=0xf result=0x00000000
+[INFO] event[3]: ssn=0x2c result=0x00000000
+[INFO] kernel termination=1 exit_status=0x00000000
+[PASS] guest executed without SIGSEGV/SIGILL/SIGBUS/SIGABRT
+[PASS] guest reached NtTerminateProcess(CurrentProcess, 0) via a real gated ntdll stub
+[PASS] guest called the real-SSN sequence NtCreateFile -> NtWriteFile -> NtClose -> NtTerminateProcess, all STATUS_SUCCESS
+[PASS] all 4 guest svc traps from rewritten ntdll stubs dispatched/resumed on the alternate stack
+[PASS] C:\windroid-hello.txt contains the 33-byte message written through real ntdll SSNs
+ALL PASS (18 checks)
+==== stage 5/5: wrealimage - optional user-supplied Windows System32 dir: static API Set / forwarder / relocation / IAT loader validation (no Windows code executed) ====
+$ /data/app/~~SjC-28Tj3O32o5vIXmIt6g==/dev.windroid.app-IAfRlhiZhTt4H-btVpWpjQ==/lib/arm64/libwrealimage_exec.so --app-domain /data/user/0/dev.windroid.app/files/system32 cmd.exe
+WinDroid real-image static loader (no guest code executed)
+root: cmd.exe  status: LOADED
+api_set_entries: 984
+modules: 5  total_imports: 2439  forwarders_followed: 60  forwarded_imports: 60  max_forwarder_depth: 1
+api_set_import_libraries: 112  api_set_hosts: 4  relocated_modules: 3  relocation_entries: 235250
+iat_slots_verified: 2439  iat_mismatches: 0
+delay_libraries: 64  delay_symbols: 267  delay_libraries_resolved: 0  unresolved_delay_api_sets: 1
+  module cmd.exe base=0x140000000 preferred=0x140000000 size=0xc4000 is_dll=no relocated=no reloc_blocks=0 reloc_entries=0 imports=282 forwarded=26 delay_libs=5 delay_symbols=19
+  module ucrtbase.dll base=0x180000000 preferred=0x180000000 size=0x229000 is_dll=yes relocated=no reloc_blocks=0 reloc_entries=0 imports=136 forwarded=14 delay_libs=0 delay_symbols=0
+  module ntdll.dll base=0x10000000000 preferred=0x180000000 size=0x437000 is_dll=yes relocated=yes reloc_blocks=33 reloc_entries=1807 imports=0 forwarded=0 delay_libs=0 delay_symbols=0
+  module kernelbase.dll base=0x100006e0000 preferred=0x180000000 size=0x6e0000 is_dll=yes relocated=yes reloc_blocks=669 reloc_entries=229454 imports=749 forwarded=5 delay_libs=56 delay_symbols=230
+  module kernel32.dll base=0x10000450000 preferred=0x180000000 size=0x16b000 is_dll=yes relocated=yes reloc_blocks=31 reloc_entries=3989 imports=1272 forwarded=15 delay_libs=3 delay_symbols=18
+result: PASS (static load, IAT patch and verification only; no Windows code was executed)

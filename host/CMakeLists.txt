@@ -28,6 +28,24 @@ else()
     target_compile_options(wrealinspect PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Portable real Windows ARM64 static loader probe: resolves API Set contracts,
+# follows forwarded exports, applies base relocations and patches IAT slots
+# using only windroid_core. Built on every host platform; the caller supplies
+# a local Windows image directory and the executable/DLL to inspect.
+add_executable(wrealimage src/wrealimage.cpp)
+target_link_libraries(wrealimage PRIVATE windroid_core)
+target_compile_features(wrealimage PRIVATE cxx_std_20)
+if (MSVC)
+    target_compile_options(wrealimage PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(wrealimage PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if (ANDROID)
+    # Android 15+ 16 KiB-page devices require every packaged ELF to be PIE with
+    # 16 KiB PT_LOAD alignment; this executable is packaged in the probe APK.
+    target_link_options(wrealimage PRIVATE -pie "-Wl,-z,max-page-size=16384")
+endif()
+
 if (ANDROID)
     if (NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         message(STATUS "WinDroid wnprobe: skipped (Android ABI '${CMAKE_ANDROID_ARCH_ABI}' is not arm64-v8a)")

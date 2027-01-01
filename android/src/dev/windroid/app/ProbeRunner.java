@@ -17,27 +17,33 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Runs four packaged native probe executables as child processes of the app and
+ * Runs five packaged native probe executables as child processes of the app and
  * captures their stdout:
  *
- *   stage 1/4  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
+ *   stage 1/5  wnprobe   - raw ARM64 svc -> seccomp RET_TRAP -> SIGSYS ->
  *                          ucontext -> TrapFrame (the bare trap path).
- *   stage 2/4  wnkernel  - the real in-process NtKernel driven through that same
+ *   stage 2/5  wnkernel  - the real in-process NtKernel driven through that same
  *                          path: PE-derived NT service numbers, virtual memory,
  *                          manual-reset events, sections, files and NtClose.
- *   stage 3/4  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
+ *   stage 3/5  wnpe      - loads a self-made ARM64 PE32+ executable, resolves
  *                          its IAT against synthetic ntdll.dll and enters the
  *                          PE entry point; the guest's own imported-service
  *                          calls reach NtKernel through the SIGSYS path.
- *   stage 4/4  wnrealntdll - optional: if the user placed ntdll.dll in the app's
+ *   stage 4/5  wnrealntdll - optional: if the user placed ntdll.dll in the app's
  *                          files directory, parses it, rewrites its syscall
  *                          stubs in memory to the gate shape, binds services by
  *                          export name and runs the self-made hello_real PE on
  *                          the real image's SSNs. No Microsoft binary is shipped.
+ *   stage 5/5  wrealimage - optional: if the user placed cmd.exe and its
+ *                          dependencies (plus apisetschema.dll) in
+ *                          files/system32, statically loads the real ARM64
+ *                          cmd.exe import closure: API Set resolution, forwarded
+ *                          exports, base relocations and IAT patching. No
+ *                          Windows code is executed and nothing is shipped.
  *
  * The executables are stored in the APK's native library directory as
  * libwnprobe_exec.so, libwnkernel_exec.so, libwnpe_exec.so and
- * libwnrealntdll_exec.so so that Android
+ * libwnrealntdll_exec.so, libwrealimage_exec.so so that Android
  * extracts them as executable files (app data directories are W^X-protected
  * since Android 10).
  */
@@ -52,13 +58,15 @@ final class ProbeRunner {
             "libwnkernel_exec.so",
             "libwnpe_exec.so",
             "libwnrealntdll_exec.so",
+            "libwrealimage_exec.so",
     };
 
     private static final String[] STAGE_TITLES = {
-            "stage 1/4: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
-            "stage 2/4: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
-            "stage 3/4: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
-            "stage 4/4: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run",
+            "stage 1/5: wnprobe - raw ARM64 svc -> seccomp SIGSYS -> TrapFrame",
+            "stage 2/5: wnkernel - real NtKernel through the SIGSYS path (virtual memory, sync, sections, files, NtClose)",
+            "stage 3/5: wnpe - load and run an ARM64 PE32+ through PeExecutable + NtKernel (IAT, mmap RX, entry, file output)",
+            "stage 4/5: wnrealntdll - optional user-supplied real ntdll.dll: gate rewrite, export binding, hello_real PE run",
+            "stage 5/5: wrealimage - optional user-supplied Windows System32 dir: static API Set / forwarder / relocation / IAT loader validation (no Windows code executed)",
     };
 
     static final class Result {
@@ -89,9 +97,23 @@ final class ProbeRunner {
         result.exitCode = 0;
 
         for (int i = 0; i < EXECUTABLES.length; i++) {
-            final Stage stage = i == 3
-                    ? runStage(context, EXECUTABLES[i], new File(context.getFilesDir(), "ntdll.dll").getAbsolutePath())
-                    : runStage(context, EXECUTABLES[i]);
+            final Stage stage;
+            if (i == 3) {
+                stage = runStage(context, EXECUTABLES[i],
+                        new File(context.getFilesDir(), "ntdll.dll").getAbsolutePath());
+            } else if (i == 4) {
+                final File system32 = new File(context.getFilesDir(), "system32");
+                if (new File(system32, "cmd.exe").isFile()) {
+                    stage = runStage(context, EXECUTABLES[i], system32.getAbsolutePath(), "cmd.exe");
+                } else {
+                    stage = new Stage();
+                    stage.exitCode = 0;
+                    stage.passed = true;
+                    stage.output = "SKIP (system32/cmd.exe not provided; optional real-image static loader not run)\n";
+                }
+            } else {
+                stage = runStage(context, EXECUTABLES[i]);
+            }
             log.append("==== ").append(STAGE_TITLES[i]).append(" ====\n");
             log.append(stage.output);
             if (!stage.output.endsWith("\n")) {
@@ -201,10 +223,17 @@ final class ProbeRunner {
                 stage.failures++;
             }
         }
+        if (stage.output.contains("result: PASS")) {
+            stage.checks++;
+        } else if (stage.output.contains("result: FAIL")) {
+            stage.checks++;
+            stage.failures++;
+        }
         final boolean skipped = stage.exitCode == 0 && stage.checks == 0 && stage.failures == 0
                 && stage.output.contains("SKIP (");
         stage.passed = skipped || (stage.exitCode == 0 && stage.checks > 0 && stage.failures == 0
-                && stage.output.contains("ALL PASS") && !stage.output.contains("FAILED ("));
+                && (stage.output.contains("ALL PASS") || stage.output.contains("result: PASS"))
+                && !stage.output.contains("FAILED (") && !stage.output.contains("result: FAIL"));
         return stage;
     }
 
