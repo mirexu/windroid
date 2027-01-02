@@ -212,6 +212,8 @@ struct RegistryServices::Impl {
     }
 };
 
+RegistryServices::RegistryServices() : RegistryServices(Options{}) {}
+
 RegistryServices::RegistryServices(const Options& options)
     : impl_(std::make_unique<Impl>(options)) {}
 

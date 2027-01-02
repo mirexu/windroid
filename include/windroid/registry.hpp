@@ -188,7 +188,10 @@ public:
         bool seed_smss_boot_profile = true;
     };
 
-    explicit RegistryServices(const Options& options = {});
+    // Declare the default out of line: Clang rejects a nested Options default
+    // member initializer used inside the enclosing class definition.
+    RegistryServices();
+    explicit RegistryServices(const Options& options);
     ~RegistryServices();
     RegistryServices(RegistryServices&&) noexcept;
     RegistryServices& operator=(RegistryServices&&) noexcept;
