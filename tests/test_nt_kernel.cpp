@@ -850,6 +850,90 @@ WD_TEST(nt_kernel_query_system_information_ex_returns_empty_power_actions) {
     WD_CHECK_EQ(return_length, std::uint64_t(4));
 }
 
+WD_TEST(nt_kernel_query_system_information_ex_reports_single_processor_topology) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQuerySystemInformationEx", kSsnQuerySiEx}}).bound,
+                std::size_t(1));
+    std::uint32_t input[2] = {};
+    std::uint64_t return_length = 0;
+    std::array<std::byte, 0x50> output{};
+
+    // Every logical-processor relationship has one synthesized processor.
+    for (std::uint32_t relationship = 0; relationship <= 7u; ++relationship) {
+        input[0] = relationship;
+        output.fill(std::byte{0xA5});
+        return_length = 0;
+        Invocation r = invoke(kernel, kSsnQuerySiEx,
+                              {0x6b, addr_of(input), sizeof(input), addr_of(output.data()),
+                               output.size(), addr_of(&return_length), 0, 0},
+                              0x12000);
+        const std::size_t required =
+            relationship == 4u ? 0x50u : relationship == 2u ? 0x38u : 0x30u;
+        WD_CHECK(r.outcome.dispatched);
+        WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+        WD_CHECK_EQ(r.frame.pc, std::uint64_t(0x12004));
+        WD_CHECK_EQ(return_length, static_cast<std::uint64_t>(required));
+        WD_CHECK_EQ(get_u32(output.data(), 0), relationship);
+        WD_CHECK_EQ(get_u32(output.data(), 4), static_cast<std::uint32_t>(required));
+        if (required < output.size()) {
+            WD_CHECK_EQ(output[required], std::byte{0xA5});
+        }
+        if (relationship == 4u) {
+            WD_CHECK_EQ(get_u16(output.data(), 8), std::uint16_t(1));   // MaximumGroupCount
+            WD_CHECK_EQ(get_u16(output.data(), 10), std::uint16_t(1));  // ActiveGroupCount
+            WD_CHECK_EQ(output[0x20], std::byte{1});                    // MaximumProcessorCount
+            WD_CHECK_EQ(output[0x21], std::byte{1});                    // ActiveProcessorCount
+            WD_CHECK_EQ(get_u64(output.data(), 0x48), std::uint64_t(1));  // ActiveProcessorMask
+        } else if (relationship == 2u) {
+            WD_CHECK_EQ(output[8], std::byte{1});                       // Level
+            WD_CHECK_EQ(output[9], std::byte{8});                       // Associativity
+            WD_CHECK_EQ(get_u16(output.data(), 10), std::uint16_t(64)); // LineSize
+            WD_CHECK_EQ(get_u32(output.data(), 12), std::uint32_t(32768));  // CacheSize
+            WD_CHECK_EQ(get_u32(output.data(), 16), std::uint32_t(0));      // CacheUnified
+            WD_CHECK_EQ(get_u16(output.data(), 38), std::uint16_t(1));      // GroupCount
+            WD_CHECK_EQ(get_u64(output.data(), 40), std::uint64_t(1));      // GroupMask[0]
+        } else {
+            // NumaNode(1)/NumaNodeEx(6) and processor relationships share the
+            // single-group affinity tail in this minimal layout.
+            WD_CHECK_EQ(get_u16(output.data(), 30), std::uint16_t(1));
+            WD_CHECK_EQ(get_u64(output.data(), 32), std::uint64_t(1));
+        }
+    }
+
+    // Required-size query and undersized buffer do not modify the payload.
+    input[0] = 0;
+    output.fill(std::byte{0xA5});
+    return_length = 0;
+    Invocation short_query = invoke(kernel, kSsnQuerySiEx,
+                                    {0x6b, addr_of(input), sizeof(input), addr_of(output.data()),
+                                     0x2f, addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(short_query.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    WD_CHECK_EQ(return_length, std::uint64_t(0x30));
+    WD_CHECK_EQ(output[0], std::byte{0xA5});
+
+    return_length = 0;
+    Invocation null_query = invoke(kernel, kSsnQuerySiEx,
+                                   {0x6b, addr_of(input), sizeof(input), 0, 0x30,
+                                    addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(null_query.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    WD_CHECK_EQ(return_length, std::uint64_t(0x30));
+
+    // Malformed input and unknown relationships are rejected explicitly.
+    Invocation null_input = invoke(kernel, kSsnQuerySiEx,
+                                   {0x6b, 0, 4, addr_of(output.data()), output.size(),
+                                    addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(null_input.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    Invocation tiny_input = invoke(kernel, kSsnQuerySiEx,
+                                   {0x6b, addr_of(input), 3, addr_of(output.data()), output.size(),
+                                    addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(tiny_input.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    input[0] = 8;
+    Invocation bad_relationship = invoke(kernel, kSsnQuerySiEx,
+                                         {0x6b, addr_of(input), sizeof(input), addr_of(output.data()),
+                                          output.size(), addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(bad_relationship.outcome.result, std::uint64_t(kStatusInvalidParameter));
+}
+
 WD_TEST(nt_kernel_alpc_associate_completion_port_is_accepted) {
     NtKernel kernel;
     constexpr std::uint16_t kSsnAlpcSetInformation = 0x1f;
