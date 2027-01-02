@@ -24,11 +24,13 @@ constexpr std::uint32_t encode_svc(std::uint16_t service) {
 
 constexpr std::uint16_t kSsnTerminate = 0x10;
 constexpr std::uint16_t kSsnAllocate = 0x11;
+constexpr std::uint16_t kSsnAllocateEx = 0x17;
 constexpr std::uint16_t kSsnFree = 0x12;
 constexpr std::uint16_t kSsnProtect = 0x13;
 constexpr std::uint16_t kSsnQueryVm = 0x14;
 constexpr std::uint16_t kSsnQuerySi = 0x15;
 constexpr std::uint16_t kSsnQuerySiEx = 0x16;
+constexpr std::uint32_t kMemTopDown = 0x00100000u;
 
 std::uint64_t addr_of(const void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -343,6 +345,69 @@ WD_TEST(nt_kernel_commit_only_null_base_allocates_and_releases) {
                                  0x8000);
     WD_CHECK_EQ(conflict.outcome.result, std::uint64_t(kStatusConflictingAddresses));
     WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(0));
+}
+
+WD_TEST(nt_kernel_allocate_ex_honours_top_down_and_validates_extended_list) {
+    NtKernelOptions options;
+    options.address_space.page_size = 0x1000;
+    options.address_space.allocation_granularity = 0x10000;
+    options.address_space.minimum_address = 0x10000;
+    options.address_space.limit_address = 0x200000;
+    NtKernel kernel(options);
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtAllocateVirtualMemoryEx", kSsnAllocateEx}}).bound,
+                std::size_t(1));
+
+    // Without MEM_TOP_DOWN the Ex service keeps the normal lowest-gap policy.
+    std::uint64_t low_base = 0;
+    std::uint64_t low_size = 0x1000;
+    Invocation low = invoke(kernel, kSsnAllocateEx,
+                            {kCurrentProcessHandle, addr_of(&low_base), addr_of(&low_size),
+                             kMemReserve | kMemCommit, kPageReadWrite, 0, 0, 0},
+                            0x8000);
+    WD_CHECK(low.outcome.dispatched);
+    WD_CHECK_EQ(low.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(low.frame.pc, std::uint64_t(0x8004));
+    WD_CHECK_EQ(low_base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(low_size, std::uint64_t(0x1000));
+
+    // An explicit base with MEM_TOP_DOWN stays at that base.
+    std::uint64_t fixed_base = 0x1f0000;
+    std::uint64_t fixed_size = 0x10000;
+    Invocation fixed = invoke(kernel, kSsnAllocateEx,
+                              {kCurrentProcessHandle, addr_of(&fixed_base), addr_of(&fixed_size),
+                               kMemReserve | kMemCommit | kMemTopDown, kPageReadWrite, 0, 0, 0},
+                              0x9000);
+    WD_CHECK_EQ(fixed.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(fixed_base, std::uint64_t(0x1f0000));
+    MemoryInfo info;
+    WD_CHECK_EQ(kernel.address_space().query(fixed_base, info), kStatusSuccess);
+    WD_CHECK_EQ(info.state, RegionState::Commit);
+    WD_CHECK_EQ(info.protection, kPageReadWrite);
+
+    // Null base with MEM_TOP_DOWN chooses the highest aligned gap below the
+    // exclusive limit and below the occupied top region.
+    std::uint64_t high_base = 0;
+    std::uint64_t high_size = 0x2000;
+    Invocation high = invoke(kernel, kSsnAllocateEx,
+                             {kCurrentProcessHandle, addr_of(&high_base), addr_of(&high_size),
+                              kMemReserve | kMemCommit | kMemTopDown, kPageReadWrite, 0, 0, 0},
+                             0xA000);
+    WD_CHECK(high.outcome.dispatched);
+    WD_CHECK_EQ(high.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(high_base, std::uint64_t(0x1e0000));
+    WD_CHECK_EQ(high_size, std::uint64_t(0x2000));
+    WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(3));
+
+    // An extended-parameter pointer is required when the count is non-zero.
+    std::uint64_t bad_base = 0;
+    std::uint64_t bad_size = 0x1000;
+    Invocation bad = invoke(kernel, kSsnAllocateEx,
+                            {kCurrentProcessHandle, addr_of(&bad_base), addr_of(&bad_size),
+                             kMemReserve | kMemCommit, kPageReadWrite, 0, 1, 0},
+                            0xB000);
+    WD_CHECK(bad.outcome.dispatched);
+    WD_CHECK_EQ(bad.outcome.result, std::uint64_t(kStatusInvalidParameter));
+    WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(3));
 }
 
 WD_TEST(nt_kernel_terminate_process_checks_handle_and_records_exit_status) {

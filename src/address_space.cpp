@@ -134,7 +134,7 @@ AddressSpace::AddressSpace(const AddressSpaceConfig& config) noexcept : config_(
 
 std::uint32_t AddressSpace::allocate(std::uint64_t* base, std::uint64_t* size,
                                      std::uint32_t allocation_type,
-                                     std::uint32_t protection) {
+                                     std::uint32_t protection, bool top_down) {
     if (!valid_ || base == nullptr || size == nullptr) {
         return kStatusInvalidParameter;
     }
@@ -167,31 +167,61 @@ std::uint32_t AddressSpace::allocate(std::uint64_t* base, std::uint64_t* size,
     }
     std::uint64_t chosen_base = 0;
     if (hint == 0) {
-        // Kernel picks the lowest free range aligned to allocation granularity.
+        // Kernel picks a free range aligned to allocation granularity.
         if (!reserve) {
             return kStatusInvalidParameter;
         }
-        std::uint64_t candidate = 0;
-        if (!align_up(config_.minimum_address, granularity, &candidate)) {
-            return kStatusNoMemory;
-        }
-        for (const MemoryRegion& region : regions_) {
-            const std::uint64_t region_end = region.base + region.size;
-            if (region_end <= candidate) {
-                continue;
-            }
-            if (candidate <= region.base && rounded_size <= region.base - candidate) {
-                break;  // Fits in the gap before this region.
-            }
-            if (!align_up(region_end, granularity, &candidate)) {
+        if (top_down) {
+            // Highest gap below the exclusive limit_address. regions_ is sorted
+            // ascending, so walk downward and move below each conflicting hole.
+            if (config_.limit_address < config_.minimum_address ||
+                rounded_size > config_.limit_address - config_.minimum_address) {
                 return kStatusNoMemory;
             }
+            std::uint64_t candidate = align_down(config_.limit_address - rounded_size, granularity);
+            if (candidate < config_.minimum_address) {
+                return kStatusNoMemory;
+            }
+            for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
+                const std::uint64_t region_end = it->base + it->size;
+                if (region_end <= candidate) {
+                    break;  // This and every lower region lie below the gap.
+                }
+                if (it->base >= candidate + rounded_size) {
+                    continue;  // Region lies above the gap.
+                }
+                if (it->base < rounded_size) {
+                    return kStatusNoMemory;
+                }
+                candidate = align_down(it->base - rounded_size, granularity);
+                if (candidate < config_.minimum_address) {
+                    return kStatusNoMemory;
+                }
+            }
+            chosen_base = candidate;
+        } else {
+            std::uint64_t candidate = 0;
+            if (!align_up(config_.minimum_address, granularity, &candidate)) {
+                return kStatusNoMemory;
+            }
+            for (const MemoryRegion& region : regions_) {
+                const std::uint64_t region_end = region.base + region.size;
+                if (region_end <= candidate) {
+                    continue;
+                }
+                if (candidate <= region.base && rounded_size <= region.base - candidate) {
+                    break;  // Fits in the gap before this region.
+                }
+                if (!align_up(region_end, granularity, &candidate)) {
+                    return kStatusNoMemory;
+                }
+            }
+            if (candidate > config_.limit_address ||
+                rounded_size > config_.limit_address - candidate) {
+                return kStatusNoMemory;
+            }
+            chosen_base = candidate;
         }
-        if (candidate > config_.limit_address ||
-            rounded_size > config_.limit_address - candidate) {
-            return kStatusNoMemory;
-        }
-        chosen_base = candidate;
     } else {
         chosen_base = align_down(hint, reserve ? granularity : page);
         if (chosen_base < config_.minimum_address || chosen_base >= config_.limit_address ||

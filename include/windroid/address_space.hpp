@@ -98,8 +98,10 @@ public:
     // NtAllocateVirtualMemory semantics.
     //   allocation_type must contain MEM_RESERVE and/or MEM_COMMIT (in M1 the
     //   only accepted bits; type is recorded as MEM_PRIVATE).
-    //   *base == 0: caller lets the kernel choose; the lowest free gap at or
-    //     above minimum_address, aligned to allocation_granularity, is used.
+    //   *base == 0: caller lets the kernel choose. By default the lowest free
+    //     gap at or above minimum_address, aligned to allocation_granularity,
+    //     is used. With top_down set, the highest such gap below
+    //     limit_address is used instead (MEM_TOP_DOWN placement).
     //     Requires MEM_RESERVE.
     //   *base != 0: rounded down to allocation_granularity for a reservation
     //     (with or without commit) or to page_size for commit-only.
@@ -110,7 +112,8 @@ public:
     //   CONFLICTING_ADDRESSES.
     //   On success *base and *size hold the rounded values.
     std::uint32_t allocate(std::uint64_t* base, std::uint64_t* size,
-                           std::uint32_t allocation_type, std::uint32_t protection);
+                           std::uint32_t allocation_type, std::uint32_t protection,
+                           bool top_down = false);
 
     // NtFreeVirtualMemory semantics.
     //   MEM_RELEASE: *size must be 0 and *base must equal an allocation base;

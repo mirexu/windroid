@@ -113,9 +113,10 @@ SERVICE_STATUS = {
     ),
     "NtAllocateVirtualMemoryEx": (
         PARTIAL,
-        "Core handler exists but has no unit-test mention. Extended parameters are only "
-        "count/pointer validated and never interpreted; MEM_TOP_DOWN is stripped/ignored; "
-        "otherwise delegates AddressSpace allocation. Exercised on smss bring-up via local traces.",
+        "Core handler is unit-tested for private reservations/commit, explicit bases and "
+        "MEM_TOP_DOWN placement in the highest aligned gap below the address-space limit. "
+        "Extended parameters are only count/pointer validated and never interpreted; "
+        "otherwise delegates AddressSpace allocation.",
     ),
     "NtFreeVirtualMemory": (
         TESTED,

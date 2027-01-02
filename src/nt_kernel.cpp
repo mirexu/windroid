@@ -269,7 +269,8 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory_ex(SyscallCall& call) noe
     // NtAllocateVirtualMemoryEx: x1 = PVOID* BaseAddress, x2 = PSIZE_T RegionSize,
     // x3 = ULONG AllocationType, x4 = ULONG PageProtection,
     // x5 = MEM_EXTENDED_PARAMETER*, x6 = ULONG ExtendedParameterCount.
-    // Extended parameters are accepted but not interpreted yet.
+    // Extended parameters are accepted but not interpreted yet. Placement
+    // hints in AllocationType are handled here rather than by the core model.
     const std::uint32_t parameter_count = static_cast<std::uint32_t>(call.arguments[6]);
     if (parameter_count != 0 && call.arguments[5] == 0) {
         return kStatusInvalidParameter;
@@ -282,11 +283,11 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory_ex(SyscallCall& call) noe
     const std::uint32_t allocation_type = static_cast<std::uint32_t>(call.arguments[3]);
     const std::uint32_t protection = static_cast<std::uint32_t>(call.arguments[4]);
     const bool new_allocation = base == 0 || (allocation_type & kMemReserve) != 0;
-    // MEM_TOP_DOWN is a placement hint; allocate from the normal range until
-    // top-down placement is modelled.
     constexpr std::uint32_t kMemTopDown = 0x00100000u;
+    const bool top_down = (allocation_type & kMemTopDown) != 0;
     const std::uint32_t status =
-        kernel->address_space_.allocate(&base, &size, allocation_type & ~kMemTopDown, protection);
+        kernel->address_space_.allocate(&base, &size, allocation_type & ~kMemTopDown, protection,
+                                        top_down);
     if (status != kStatusSuccess) {
         return status;
     }
