@@ -312,26 +312,33 @@ Current state (`host/src/wnrealinit.cpp`, `host/src/win_trampoline.S`,
 `host/src/seccomp_filter.cpp`, `host/src/ucontext_bridge.cpp`,
 `src/trap_frame_android.cpp`, `src/nt_kernel.cpp`):
 
-- One global alternate signal stack (`g_altstack`, `wnrealinit.cpp:66`), installed
-  for the calling thread only (`wnrealinit.cpp:2935-2943`). A new worker thread has no
-  `SIGSYS` altstack.
+- `wnrealinit.cpp` still owns one global alternate signal stack (`g_altstack`,
+  `:66`), installed for the calling thread only (`:2935-2943`). A new worker thread
+  has no `SIGSYS` altstack. (W1 adds a standalone per-thread manager — see the
+  status note at the end of this subsection — but nothing calls it yet.)
 - One global handler state (`g_state`, `:194`), one global `g_pending` continue
   buffer (`:198`), one `g_exit_env` `sigjmp_buf` (`:199`), one `g_process_peb`/`g_process_teb`
   (`:200-201`), one `g_view_watch` (`:219`). The `SIGSYS` handler reads/writes these
-  globals (`:1555-1907`), so concurrent traps from two threads would race.
-- One native trampoline save slot: `wn_trampoline_saved` is a single 16-byte global
-  (`win_trampoline.S:67-73`); `wn_call_windows` saves host `x18`/`sp` there, sets
-  `x18 = teb`, switches `sp`, and branches to the guest entry (`:12-31`).
-  `wn_restore_host_x18` loads from the same global (`:51-55`). Two guest threads
-  cannot use this concurrently.
-- `capture_ucontext`/`restore_ucontext` move only `x0..x30`, `sp`, `pc`, `pstate`
-  (`host/src/ucontext_bridge.cpp:27-45`; Android `src/trap_frame_android.cpp:9-27`).
-  The kernel's signal frame also carries the FPSIMD/SIMD state; the C++ handler may
-  clobber guest SIMD registers because they are never restored. Real Windows code
-  (memcpy, crypto, ntdll paths) uses SIMD; this is a latent correctness bug even for
-  one thread and a must-fix for real workloads. (The `TrapFrame` type has no FPSIMD
-  fields; the fix is either save/restore the signal-frame FPSIMD context or guarantee
-  and verify no FP/SIMD use in handlers — the latter is not robust across libc.)
+  globals (`:1555-1907`), so concurrent traps from two threads would race. W1's
+  `pending_trap_context()` helper is not wired in yet.
+- Trampoline save slot: W1 replaced the single 16-byte global `wn_trampoline_saved`
+  with a per-thread `TrampolineSlot` (`thread_runtime.hpp:25-32`; the `thread_local`
+  instance and `wn_trampoline_slot()` accessor are in `ucontext_bridge.cpp:291-297`).
+  `wn_call_windows` saves host `x18`/`sp` in the calling thread's slot and
+  `wn_restore_host_x18` reloads from that thread's slot; the guest entry ABI is
+  unchanged. This is the only W1 change reachable from the live probe; no real
+  second guest thread runs yet.
+- `TrapFrame` still carries only `x0..x30`, `sp`, `pc`, `pstate`; Android's
+  `src/trap_frame_android.cpp:9-27` remains GP-only. **Correction to the original
+  analysis:** on AArch64 Linux/Android the kernel's `rt_sigreturn` restores the
+  `fpsimd_context` in the signal frame, so a normal syscall trap does not lose guest
+  SIMD merely because the C++ handler used FP/SIMD; the earlier claim that it does
+  was too strong. What was missing is an explicit per-thread guest FPSIMD record for
+  a future cross-thread context switch. W1 adds one: `capture_ucontext` snapshots the
+  `fpsimd_context` (`__reserved`, offset `0x120`) and `restore_ucontext` writes it
+  back (`ucontext_bridge.cpp:84-115,155-163`; `fpsimd_state.hpp`). Scope is FPSIMD
+  only, not SVE; it has not been exercised on a device or across a real thread
+  switch.
 - Host Bionic TLS uses `TPIDR_EL0`; Windows ARM64 uses `x18` as TEB. The current
   design does not touch `TPIDR_EL0`; keep it that way. `x18` is per-thread guest
   state, not host TLS.
@@ -354,23 +361,52 @@ Required:
    handlers must be safe to run concurrently and dispatch on the trapping thread.
    Signal dispositions are process-wide, but altstacks and masks are per-thread.
 3. Seccomp: `install_probe_filter` installs without `SECCOMP_FILTER_FLAG_TSYNC`
-   (`seccomp_filter.cpp:49-77`; comment at `:63-66` says "calling thread only"). The
+   (`seccomp_filter.cpp:51-79`; comment at `:65-68` says "calling thread only"). The
    filter therefore covers the installing thread and threads it subsequently creates
    (filters are inherited by clone children); it does **not** cover pre-existing host
    threads. Every thread that will execute guest `svc` instructions must have the
-   filter installed before entering guest code (or the app should use TSYNC if
-   pre-existing threads matter). A guest thread running without the filter would
+   filter installed before entering guest code, or the app must install with TSYNC
+   where pre-existing threads matter. A guest thread running without the filter would
    execute `svc #18` as a raw Linux syscall (x8 is whatever the guest stub puts
-   there) — a security and correctness hole. Test this explicitly on a worker thread.
-4. FPSIMD: save/restore the full guest FP/SIMD state across syscall handling. Also
-   verify `pstate`/CCR and NZCV handling; the current `TrapFrame` only carries
-   `pstate` (`ucontext_bridge.cpp:34`).
+   there) — a security and correctness hole. W1 adds a standalone TSYNC helper,
+   `install_probe_filter_tsync` (`seccomp_filter.cpp:81-115`), but `wnrealinit.cpp`
+   still calls the non-TSYNC function; nothing uses the helper yet and its on-device
+   behavior is unverified.
+4. FPSIMD: keep the guest FP/SIMD state attached to the guest thread context and
+   verify it across a real thread switch (W1's snapshot/restore covers only the
+   `fpsimd_context` record). Also verify `pstate`/CCR and NZCV handling; the current
+   `TrapFrame` only carries `pstate`.
 5. `NtContinue`/`NtRaiseException`/thread start: building a fresh `ucontext`/trap
    frame for a new thread (with `x18` = its TEB, `sp` = its stack, `pc` = start
    routine) and resuming it; returning from a trap must restore the FPSIMD context
    and `x18` for the right thread.
 6. `NtTerminateThread`/thread exit: unwind one guest thread without `siglongjmp`ing
    other threads; `NtTerminateProcess` must stop all threads of the process.
+
+#### W1 status (foundation only — not threadpool support)
+
+W1 landed in the host tree; `wnrealinit.cpp` integration is deliberately on hold
+because another workstream owns that file for the `NtCreateUserProcess` milestone.
+
+- **Landed:** per-thread trampoline save slot (`win_trampoline.S`,
+  `thread_runtime.hpp:25-32`, `ucontext_bridge.cpp:291-297`); a standalone per-thread
+  altstack manager (64 KiB usable + guard page, `SS_ONSTACK` refusal, safe
+  replace/uninstall; `ucontext_bridge.cpp:127-151,167-285`); per-thread FPSIMD
+  `fpsimd_context` snapshot/restore (`fpsimd_state.hpp`,
+  `ucontext_bridge.cpp:84-115,155-163`); a `PendingTrapContext` helper; a standalone
+  TSYNC seccomp install helper; and 5 portable tests in `tests/test_host_runtime.cpp`.
+- **Not implemented and not claimed:** real guest threads, TEB/stack allocation, a
+  scheduler, worker-factory objects or worker creation, blocking waits/wakeups,
+  APC/alertable waits, thread-safe kernel services, or any change to `WN_SYNC_TP`
+  behavior. `wnrealinit.cpp` still uses its own global altstack, handler state, exit
+  buffer and non-TSYNC seccomp install, so the standalone helpers above are dormant
+  until integrated.
+- **Verification:** NDK arm64 compile with `-Werror` for the touched translation
+  units; full `build-host-ndk` succeeds after lead fix `9dd2527`; the 5 host-runtime
+  tests pass in the MSVC run (lead's full run: 196 tests, 1 failure, only the
+  sections test). The assembly trampoline was checked in Unicorn emulation (26/26
+  checks, with a stubbed slot accessor) and a combined arm64 smoke executable links,
+  but nothing ran on an Android device.
 
 ### 4.2 Real guest threads, per-thread TEB, shared PEB, x18, stack
 
@@ -580,6 +616,11 @@ W1-W3 can proceed in parallel with W6 (process model); W4 is the first stream th
 makes the smss threadpool path real. W6 is the stream that makes `#477` succeed.
 Neither substitutes for the other.
 
+**W1 status:** the landed W1 slice covers only the per-thread trampoline slot plus
+standalone altstack/FPSIMD/pending/TSYNC helpers and portable tests (§4.1). Migration
+of handler state, `sigjmp_buf` and per-thread `g_current_kernel`, TEB/stack
+allocation, and integration into `wnrealinit.cpp` remain open; W2+ have not started.
+
 ## 6. Threadpool boot work vs. multi-process creation
 
 These are different gaps and should not be conflated in reporting:
@@ -628,7 +669,9 @@ pending-continue, handler state, FPSIMD save/restore, seccomp coverage; TEB allo
 and per-thread guest stacks, shared PEB, real guest thread IDs, x18 on every return.
 Gate: the W1/W2 tests above pass with 2+ concurrent native threads and with an
 FP/SIMD-heavy handler. No guest-visible Windows behavior changes yet; the existing
-single-thread path must stay green.
+single-thread path must stay green. W1 has landed only the foundation in §4.1's
+status note; integration into the probe, TEB allocation and the rest of Stage 1
+remain open.
 
 ### Stage 2 — real blocking wait primitives (W3)
 
@@ -749,10 +792,16 @@ Source and runtime (all under `D:\code\WinDroid` unless noted):
   `:2882-2891` TEB fields; `:2919-2929` initial CONTEXT; `:2935-3003` signal/seccomp
   setup and entry; `:2434` `NtCreateWorkerFactory` registration; `:2428`
   `NtReleaseWorkerFactoryWorker` registration.
-- `host/src/seccomp_filter.cpp:23-46,49-77` filter traps only SSN 18, no TSYNC.
-- `host/src/win_trampoline.S:12-45,51-73` single global host save slot and x18 switch.
-- `host/src/ucontext_bridge.cpp:27-45`, `src/trap_frame_android.cpp:9-27`: GP regs/
-  sp/pc/pstate only, no FPSIMD.
+- `host/src/seccomp_filter.cpp:23-46,51-79` filter traps only SSN 18, no TSYNC;
+  `:81-115` W1 standalone TSYNC install helper, currently callerless.
+- W1 host runtime: `host/src/win_trampoline.S` per-thread slot;
+  `host/src/thread_runtime.hpp` (`TrampolineSlot`, `PendingTrapContext`, altstack and
+  TSYNC declarations); `host/src/ucontext_bridge.cpp:84-115,155-163` FPSIMD
+  snapshot/restore, `:127-151,167-285` altstack manager, `:291-297` slot accessor;
+  `host/src/fpsimd_state.hpp` record codec; `tests/test_host_runtime.cpp` 5 tests.
+- `src/trap_frame_android.cpp:9-27` remains GP regs/sp/pc/pstate only; `TrapFrame`
+  has no FPSIMD fields. W1 snapshots the signal-frame `fpsimd_context` separately in
+  the host bridge (see §4.1 status note).
 - `src/nt_kernel.cpp:20,135-164`: `thread_local g_current_kernel`; dispatch mutates
   shared service activations and `file_services_`.
 - `src/object_manager.cpp:54` thread-local activation; `:616-672`

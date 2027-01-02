@@ -6,6 +6,8 @@
 #include <linux/audit.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace windroid::host {
 namespace {
@@ -67,6 +69,42 @@ bool install_probe_filter(std::uint32_t probe_syscall, int* error_out) noexcept 
     if (rc != 0) {
         if (error_out != nullptr) {
             *error_out = errno;
+        }
+        return false;
+    }
+    if (error_out != nullptr) {
+        *error_out = 0;
+    }
+    return true;
+}
+
+bool install_probe_filter_tsync(std::uint32_t probe_syscall, int* error_out) noexcept {
+    // Built before the filter is active; the vector only frees memory after the
+    // kernel has copied the program, which the filter allows.
+    const std::vector<sock_filter> program = build_probe_filter(probe_syscall);
+    if (program.size() > 0xFFFFu) {
+        if (error_out != nullptr) {
+            *error_out = EINVAL;
+        }
+        return false;
+    }
+    sock_fprog description{};
+    description.len = static_cast<unsigned short>(program.size());
+    description.filter = const_cast<sock_filter*>(program.data());
+
+    // seccomp(2) is the only interface that accepts SECCOMP_FILTER_FLAG_TSYNC;
+    // prctl(PR_SET_SECCOMP) cannot express the flag.  TSYNC requires every
+    // thread to share the same filter ancestry; threads created afterwards
+    // inherit the filter from their creator.  The caller must already have set
+    // PR_SET_NO_NEW_PRIVS (seccomp refuses the filter otherwise).
+    const long rc = ::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                              SECCOMP_FILTER_FLAG_TSYNC, &description);
+    if (rc != 0) {
+        if (error_out != nullptr) {
+            // On failure seccomp(2) returns -1 and sets errno.  If TSYNC could
+            // not be applied to every thread, the kernel instead returns the
+            // positive TID of a thread that caused the failure.
+            *error_out = (rc > 0) ? static_cast<int>(rc) : errno;
         }
         return false;
     }
