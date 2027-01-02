@@ -329,6 +329,16 @@ SERVICE_STATUS = {
         "Writes a synthetic handle kind 4 and returns SUCCESS; no timer or signal state. "
         "Host-only, zero unit-test mentions.",
     ),
+    "NtCreateUserProcess": (
+        PARTIAL,
+        "Fail-closed decode gate for the live 11-argument call: validates PS_CREATE_INFO, "
+        "PS_ATTRIBUTE_LIST, ProcessParameters, UNICODE_STRING image path/command line, "
+        "OBJECT_ATTRIBUTES and output writability. A valid call always returns "
+        "STATUS_NOT_IMPLEMENTED and writes no guest memory; malformed input returns the "
+        "documented invalid-address or invalid-parameter status. The portable decoder has "
+        "dedicated unit tests; the host adapter is compiled for arm64 but not yet exercised "
+        "on a device. No process or thread is created. Trace with WN_TRACE_CREATE_DECODE=1.",
+    ),
     "NtCreateWaitCompletionPacket": (
         SYNTHETIC,
         "Writes a synthetic handle kind 3 and returns SUCCESS; no wait/callback object. "

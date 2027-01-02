@@ -42,6 +42,7 @@
 #include "windroid/nt_status.hpp"
 #include "windroid/pe_image.hpp"
 #include "windroid/pe_loader.hpp"
+#include "windroid/process_creation.hpp"
 #include "windroid/real_loader.hpp"
 #include "windroid/service_stub_scan.hpp"
 #include "windroid/syscall_table.hpp"
@@ -193,10 +194,15 @@ struct HandlerState {
 
 HandlerState g_state;
 bool g_trace_svc = false;
+bool g_trace_create_decode = false;
 bool g_verbose = false;
 int g_trap_skip = 0;
 PendingContinue g_pending;
 sigjmp_buf g_exit_env;
+// Guest SP captured at the SVC trap that is currently being dispatched, so
+// handlers for syscalls with stack-passed arguments (x8..x10, 11-argument
+// ARM64 ABI) can read them. Set immediately before NtKernel::dispatch.
+std::uint64_t g_dispatch_guest_sp = 0;
 std::uint64_t g_process_peb = 0;
 std::uint64_t g_process_teb = 0;
 std::string g_windows_dir;
@@ -1550,6 +1556,121 @@ std::uint32_t resolve_section_file(void* context, std::uint64_t file_handle,
     return bridge->files->read_file_contents(file_handle, contents);
 }
 
+// Address-space backed memory view for the NtCreateUserProcess decode gate.
+// The gate only reads committed, readable guest pages and checks that output
+// buffers are writable; it never writes through this interface. Reading is
+// gated on the portable AddressSpace model so a bad guest pointer is rejected
+// with STATUS_ACCESS_VIOLATION instead of faulting the host process.
+class HostProcessCreationMemory final : public windroid::ProcessCreationMemory {
+public:
+    explicit HostProcessCreationMemory(windroid::NtKernel* kernel) : kernel_(kernel) {}
+
+    bool readable(std::uint64_t address, std::size_t size) const override {
+        return check(address, size, false);
+    }
+
+    bool writable(std::uint64_t address, std::size_t size) const override {
+        return check(address, size, true);
+    }
+
+    bool read(std::uint64_t address, void* destination, std::size_t size) const override {
+        if (!readable(address, size)) {
+            return false;
+        }
+        if (size != 0) {
+            std::memcpy(destination,
+                        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), size);
+        }
+        return true;
+    }
+
+private:
+    bool check(std::uint64_t address, std::size_t size, bool for_write) const {
+        if (kernel_ == nullptr || size == 0) {
+            return false;
+        }
+        const windroid::AddressSpace& space = kernel_->address_space();
+        const windroid::AddressSpaceConfig& config = space.config();
+        // Use the address space's own user bounds and guard against overflow
+        // when checking [address, address + size).
+        if (address < config.minimum_address || address >= config.limit_address ||
+            static_cast<std::uint64_t>(size) > config.limit_address - address) {
+            return false;
+        }
+        const std::uint64_t end = address + static_cast<std::uint64_t>(size);
+        std::uint64_t cursor = address;
+        while (cursor < end) {
+            windroid::MemoryInfo info{};
+            if (space.query(cursor, info) != windroid::kStatusSuccess ||
+                info.state != windroid::RegionState::Commit) {
+                return false;
+            }
+            // Guard pages raise on any access whatever their base protection;
+            // the portable predicate also rejects NOACCESS / execute-only for
+            // reads and read-only protections for writes.
+            if (for_write ? !windroid::protection_allows_write(info.protection)
+                          : !windroid::protection_allows_read(info.protection)) {
+                return false;
+            }
+            const std::uint64_t region_end = info.base + info.region_size;
+            if (region_end <= cursor) {
+                return false;
+            }
+            cursor = region_end < end ? region_end : end;
+        }
+        return true;
+    }
+
+    windroid::NtKernel* kernel_ = nullptr;
+};
+
+// NtCreateUserProcess: fail-closed decode gate (M1). Real process creation
+// still needs the process/thread/section/loader/token semantics tracked in
+// docs/research/smss-boot-map.md, so this handler only decodes the 11-argument
+// request (x0..x7 plus the stack-passed x8..x10) and always answers
+// STATUS_NOT_IMPLEMENTED for a well-formed request. Malformed pointers or
+// structures are reported as STATUS_ACCESS_VIOLATION /
+// STATUS_INVALID_PARAMETER by the portable decoder. It never writes guest
+// memory: ProcessHandle/ThreadHandle and the client-id/image-info outputs are
+// untouched. Set WN_TRACE_CREATE_DECODE=1 to print the decoded live request.
+std::uint64_t handle_create_user_process(windroid::SyscallCall& call) {
+    windroid::NtCreateUserProcessArguments args{};
+    args.process_handle = call.arguments[0];
+    args.thread_handle = call.arguments[1];
+    args.process_desired_access = call.arguments[2];
+    args.thread_desired_access = call.arguments[3];
+    args.process_object_attributes = call.arguments[4];
+    args.thread_object_attributes = call.arguments[5];
+    args.process_flags = static_cast<std::uint32_t>(call.arguments[6]);
+    args.thread_flags = static_cast<std::uint32_t>(call.arguments[7]);
+
+    // The ARM64 11-argument ABI passes ProcessParameters, CreateInfo and
+    // AttributeList in x8..x10, i.e. in three consecutive words at SP.
+    HostProcessCreationMemory memory(g_state.kernel);
+    std::uint64_t stack_arguments[3] = {};
+    const std::uint64_t sp = g_dispatch_guest_sp;
+    if (sp != 0 && memory.readable(sp, sizeof(stack_arguments))) {
+        std::memcpy(stack_arguments,
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(sp)),
+                    sizeof(stack_arguments));
+        args.process_parameters = stack_arguments[0];
+        args.create_info = stack_arguments[1];
+        args.attribute_list = stack_arguments[2];
+        args.stack_arguments_readable = true;
+    } else {
+        args.stack_arguments_readable = false;
+    }
+
+    const windroid::NtCreateUserProcessDecode result =
+        windroid::decode_nt_create_user_process(args, memory);
+    if (g_trace_create_decode) {
+        const std::string text = windroid::format_nt_create_user_process_decode(result);
+        std::printf("%s\n", text.c_str());
+        std::fflush(stdout);
+    }
+    return result.status;
+}
+
 }  // namespace
 
 extern "C" void wnrealinit_sigsys_handler(int signal_number, siginfo_t* info,
@@ -1637,6 +1758,7 @@ extern "C" void wnrealinit_sigsys_handler(int signal_number, siginfo_t* info,
     const std::uint64_t seventh_arg = frame.x[6];
     const std::uint64_t eighth_arg = frame.x[7];
     const std::uint64_t caller_sp = frame.sp;
+    g_dispatch_guest_sp = caller_sp;
     const TrapOutcome outcome = state.kernel->dispatch(frame, instruction);
     if (g_view_watch.pending != 0) {
         g_view_watch.pending = 0;
@@ -2462,6 +2584,7 @@ int main(int argc, char** argv) {
     kernel.syscalls().register_handler("NtQueryValueKey", &handle_query_value_key);
     kernel.syscalls().register_handler("NtEnumerateValueKey", &handle_enumerate_value_key);
     kernel.syscalls().register_handler("NtAreMappedFilesTheSame", &handle_are_mapped_files_the_same);
+    kernel.syscalls().register_handler("NtCreateUserProcess", &handle_create_user_process);
     const windroid::BindReport bind_report = kernel.syscalls().bind_image(*ntdll_image, "ntdll.dll");
     std::printf("[INFO] bound %zu handlers to real ntdll SSNs (already_bound=%zu ignored=%zu issues=%zu)\n",
                 bind_report.bound, bind_report.already_bound, bind_report.ignored,
@@ -2984,6 +3107,9 @@ int main(int argc, char** argv) {
     g_process_teb = layout.teb;
     g_state.kernel = &kernel;
     g_trace_svc = std::getenv("WN_TRACE_SVC") != nullptr;
+    if (const char* create_trace = std::getenv("WN_TRACE_CREATE_DECODE"); create_trace != nullptr) {
+        g_trace_create_decode = create_trace[0] != '\0' && create_trace[0] != '0';
+    }
     if (const char* skip_text = std::getenv("WN_TRAP_SKIP"); skip_text != nullptr) {
         g_trap_skip = std::atoi(skip_text);
         if (g_trap_skip < 0) {
