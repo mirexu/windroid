@@ -193,7 +193,8 @@ struct MapViewRequest {
 //     *handle null -> INVALID_PARAMETER; page_protection not one of the eight
 //     PAGE_* values -> INVALID_PAGE_PROTECTION; maximum_size 0 or rounding
 //     overflow -> INVALID_PARAMETER; SEC_IMAGE/SEC_FILE/SEC_PROTECTED_IMAGE set
-//     -> INVALID_PARAMETER; SEC_COMMIT|SEC_NO_CHANGE is accepted and recorded;
+//     -> INVALID_PARAMETER; SEC_COMMIT|SEC_NO_CHANGE is accepted and enforced
+//     on every view of the section (see protect_view);
 //     SEC_RESERVE/SEC_LARGE_PAGES/SEC_WRITE_COMBINE or an unknown bit ->
 //     NOT_SUPPORTED; name invalid (empty only allowed when
 //     name==nullptr, see below) or already taken -> OBJECT_NAME_INVALID /
@@ -206,8 +207,11 @@ struct MapViewRequest {
 //     -> INVALID_PARAMETER; SEC_IMAGE with page_protection not
 //     PAGE_EXECUTE* -> INVALID_PAGE_PROTECTION; SEC_IMAGE_NO_EXECUTE requires
 //     PAGE_READONLY. SEC_FILE is implied for file-backed sections (explicit or
-//     absent both accepted). SEC_IMAGE cannot be combined with SEC_RESERVE or
-//     SEC_LARGE_PAGES.
+//     absent both accepted). SEC_IMAGE cannot be combined with SEC_RESERVE,
+//     SEC_LARGE_PAGES or SEC_NO_CHANGE (the combination -> INVALID_PARAMETER,
+//     as NtCreateSection rejects it). A non-image file-backed section may carry
+//     SEC_NO_CHANGE; it is enforced on its views exactly like on pagefile
+//     sections.
 //   open_section:
 //     handle null/name invalid -> INVALID_PARAMETER; name empty -> NOT_FOUND;
 //     name not currently present -> OBJECT_NAME_NOT_FOUND.
@@ -226,15 +230,20 @@ struct MapViewRequest {
 //     INVALID_PARAMETER; image section with a ViewSize other than 0 or the
 //     section size -> INVALID_VIEW_SIZE; InheritDisposition not 1 or 2 ->
 //     INVALID_PARAMETER; MEM_RESERVE set -> NOT_SUPPORTED; AllocationType
-//     (minus MEM_TOP_DOWN/MEM_DIFFERENT_IMAGE_BASE_OK) not exactly MEM_COMMIT ->
-//     INVALID_PARAMETER; commit_size is only meaningful on pagefile views
+//     (minus MEM_TOP_DOWN/MEM_DIFFERENT_IMAGE_BASE_OK/SEC_NO_CHANGE) not
+//     exactly MEM_COMMIT -> INVALID_PARAMETER; SEC_NO_CHANGE in AllocationType
+//     is accepted and locks this view to its initial protection even when the
+//     section was not created with SEC_NO_CHANGE; commit_size is only
+//     meaningful on pagefile views
 //     (rounded up to the page; larger than the view -> INVALID_PARAMETER), and
 //     is ignored on file/image views; protection incompatible
 //     with the section protection -> SECTION_PROTECTION; address conflict ->
 //     CONFLICTING_ADDRESSES; no gap large enough -> NO_MEMORY.
 //   unmap_view:
 //     address not inside any view -> NOT_MAPPED_VIEW. `address` may be any
-//     address inside the view; the whole view is removed.
+//     address inside the view; the whole view is removed. SEC_NO_CHANGE does
+//     not prevent unmapping: Windows' NtUnmapViewOfSection allows deletion of
+//     an ordinary (non MiSecureVirtualMemory-secured) SEC_NO_CHANGE view.
 //   read_view / write_view:
 //     address not inside a view / offset+size past the view end -> NOT_MAPPED_VIEW
 //     / INVALID_VIEW_SIZE (a null buffer with non-zero size -> INVALID_PARAMETER);
@@ -347,7 +356,13 @@ public:
     // different protection from the rest of the view. A null argument or zero
     // size yields INVALID_PARAMETER; a range that is not covered by one view
     // yields NOT_MAPPED_VIEW (or NOT_SUPPORTED when it leaves the view); an
-    // incompatible protection yields SECTION_PROTECTION.
+    // incompatible protection yields SECTION_PROTECTION; a SEC_NO_CHANGE view
+    // (section created with SEC_NO_CHANGE, or view mapped with SEC_NO_CHANGE in
+    // AllocationType) rejects any protection different from its current one
+    // with INVALID_PAGE_PROTECTION, checked before the compatibility rules,
+    // while a request for the current protection is a successful no-op that
+    // still rounds *base/*size and reports the current protection as
+    // *old_protection.
     //
     // Data/pagefile-backed sections keep the normal view-protection
     // compatibility rules; a WRITECOPY/EXECUTE_WRITECOPY section maximum also

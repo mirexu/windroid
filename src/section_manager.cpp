@@ -406,9 +406,11 @@ std::uint32_t SectionManager::create_pagefile_section(std::uint32_t page_protect
          (abi::kSecImage | abi::kSecFile | abi::kSecProtectedImage | abi::kSecNoCache)) != 0) {
         return kStatusInvalidParameter;
     }
-    // SEC_NO_CHANGE is recorded with the section. Its protection constraints
-    // are not enforced by this single-threaded prototype yet; smss.exe creates
-    // its initial process-parameter section with SEC_COMMIT|SEC_NO_CHANGE.
+    // SEC_NO_CHANGE is recorded with the section and enforced on every view:
+    // protect_view() rejects a protection change with INVALID_PAGE_PROTECTION
+    // (a request for the current protection is a successful no-op), while
+    // unmap_view() stays allowed. smss.exe creates its initial
+    // process-parameter section with SEC_COMMIT|SEC_NO_CHANGE.
     if ((allocation_attributes &
          (abi::kSecReserve | abi::kSecLargePages | abi::kSecWriteCombine)) != 0) {
         return kStatusNotSupported;
@@ -470,7 +472,7 @@ std::uint32_t SectionManager::create_file_section(const std::vector<std::uint8_t
     }
     constexpr std::uint32_t kKnownAttributes =
         abi::kSecFile | abi::kSecImage | abi::kSecNoCache | abi::kSecReserve |
-        abi::kSecCommit | abi::kSecWriteCombine | abi::kSecLargePages |
+        abi::kSecCommit | abi::kSecNoChange | abi::kSecWriteCombine | abi::kSecLargePages |
         abi::kSecProtectedImage;
     if ((allocation_attributes & ~kKnownAttributes) != 0) {
         return kStatusNotSupported;
@@ -480,6 +482,12 @@ std::uint32_t SectionManager::create_file_section(const std::vector<std::uint8_t
         return kStatusNotSupported;
     }
     const bool is_image = (allocation_attributes & abi::kSecImage) != 0;
+    if (is_image && (allocation_attributes & abi::kSecNoChange) != 0) {
+        // SEC_NO_CHANGE cannot be combined with SEC_IMAGE (NtCreateSection
+        // returns STATUS_INVALID_PARAMETER for the combination). File-backed
+        // non-image sections may carry it; its effect is enforced on views.
+        return kStatusInvalidParameter;
+    }
     if (is_image) {
         if ((allocation_attributes & abi::kSecNoCache) != 0) {
             // SEC_IMAGE_NO_EXECUTE
@@ -686,13 +694,18 @@ std::uint32_t SectionManager::map_view(const MapViewRequest& request, ViewInfo* 
     }
     constexpr std::uint32_t kAllowedAllocationFlags =
         abi::kMemTopDown | abi::kMemDifferentImageBaseOk;
-    const std::uint32_t remaining = request.allocation_type &
-                                    ~(abi::kMemReserve | kAllowedAllocationFlags);
+    // SEC_NO_CHANGE is also accepted as a map-time AllocationType flag (it is
+    // part of the valid NtMapViewOfSection allocation types): the resulting view
+    // is locked to its initial protection even when the section itself was not
+    // created with SEC_NO_CHANGE.
+    const std::uint32_t other_flags = request.allocation_type & ~abi::kSecNoChange;
+    const std::uint32_t remaining =
+        other_flags & ~(abi::kMemReserve | kAllowedAllocationFlags);
     // ntdll maps anonymous pagefile-backed sections with AllocationType == 0
     // (for example its loader-owned 0x530-byte process bookkeeping block).
     // Windows therefore accepts an omitted commit flag for every section kind;
     // the view is committed according to the section's allocation attributes.
-    if (remaining != abi::kMemCommit && request.allocation_type != 0) {
+    if (remaining != abi::kMemCommit && other_flags != 0) {
         return kStatusInvalidParameter;
     }
     const std::uint64_t page = d.page_size;
@@ -794,6 +807,10 @@ std::uint32_t SectionManager::unmap_view(std::uint64_t address, ViewInfo* remove
     if (it == d.views.end()) {
         return kStatusNotMappedView;
     }
+    // SEC_NO_CHANGE locks a view's protection, not its lifetime: Windows'
+    // NtUnmapViewOfSection runs the secured-VAD deletion check, which allows
+    // ordinary (non MiSecureVirtualMemory-secured) SEC_NO_CHANGE sections and
+    // then removes the VAD, so unmapping stays allowed.
     ViewObject object = std::move(it->second);
     const std::uint64_t base = it->first;
     d.views.erase(it);
@@ -852,6 +869,24 @@ std::uint32_t SectionManager::protect_view(std::uint64_t* base, std::uint64_t* s
     const std::uint64_t view_end = view.info.base_address + view.info.size;
     if (begin < view.info.base_address || rounded_size > view_end - begin) {
         return kStatusNotSupported;
+    }
+    // SEC_NO_CHANGE: a view created from a SEC_NO_CHANGE section, or mapped
+    // with SEC_NO_CHANGE in its AllocationType, must keep its protection.
+    // Windows checks the secured VAD before the section compatibility rules and
+    // fails any protection change with STATUS_INVALID_PAGE_PROTECTION; asking
+    // for the protection the view already has is a successful no-op. The view
+    // can still be unmapped (see unmap_view).
+    const bool no_change =
+        (view.section->allocation_attributes & abi::kSecNoChange) != 0 ||
+        (view.info.allocation_type & abi::kSecNoChange) != 0;
+    if (no_change) {
+        if (new_protection != view.info.page_protection) {
+            return kStatusInvalidPageProtection;
+        }
+        *base = begin;
+        *size = rounded_size;
+        *old_protection = view.info.page_protection;
+        return kStatusSuccess;
     }
     // NtProtectVirtualMemory on a mapped view may make copy-on-write pages
     // directly writable (ntdll does exactly this for image data pages). A
@@ -1234,7 +1269,16 @@ std::uint64_t SectionServices::handle_create_section(SyscallCall& call) {
     const std::uint64_t protection_argument = call.arguments[4];
     const std::uint64_t attributes_argument = call.arguments[5];
     const std::uint64_t file_handle = call.arguments[6];
+#if defined(_MSC_VER)
+    char* trace_section_value = nullptr;
+    std::size_t trace_section_length = 0;
+    const bool trace_section =
+        _dupenv_s(&trace_section_value, &trace_section_length, "WN_TRACE_SECTION") == 0 &&
+        trace_section_value != nullptr;
+    std::free(trace_section_value);
+#else
     const bool trace_section = std::getenv("WN_TRACE_SECTION") != nullptr;
+#endif
     (void)desired_access;
     if (handle_pointer == 0) {
         return kStatusInvalidParameter;

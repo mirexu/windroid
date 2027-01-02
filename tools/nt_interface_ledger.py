@@ -126,7 +126,9 @@ SERVICE_STATUS = {
     "NtProtectVirtualMemory": (
         TESTED,
         "Private ranges go through AddressSpace::protect; ranges inside a section view are "
-        "routed to SectionManager::protect_view (writecopy/image rules tested).",
+        "routed to SectionManager::protect_view (writecopy/image/NO_CHANGE rules tested: a "
+        "SEC_NO_CHANGE view rejects a different protection with INVALID_PAGE_PROTECTION and "
+        "accepts the current protection as a no-op).",
     ),
     "NtQueryVirtualMemory": (
         TESTED,
@@ -200,7 +202,8 @@ SERVICE_STATUS = {
         TESTED,
         "Pagefile, file-backed and image sections with host-memory backing (pages owned by "
         "SectionManager); SEC_RESERVE/SEC_LARGE_PAGES/SEC_WRITE_COMBINE and unknown bits "
-        "NOT_SUPPORTED; SEC_NO_CHANGE recorded without enforcement; access masks not enforced.",
+        "NOT_SUPPORTED; SEC_NO_CHANGE is enforced on every view of the section (and SEC_IMAGE "
+        "with SEC_NO_CHANGE is INVALID_PARAMETER); access masks not enforced.",
     ),
     "NtOpenSection": (
         TESTED,
@@ -210,12 +213,15 @@ SERVICE_STATUS = {
     "NtMapViewOfSection": (
         TESTED,
         "MEM_COMMIT views only (MEM_RESERVE NOT_SUPPORTED); pagefile/file/image kinds; "
-        "WRITECOPY private pages; ZeroBits capped; 9th/10th arguments read from guest SP; "
-        "host pages plus AddressSpace bookkeeping.",
+        "WRITECOPY private pages; SEC_NO_CHANGE as an AllocationType flag locks that view's "
+        "protection; ZeroBits capped; 9th/10th arguments read from guest SP; host pages plus "
+        "AddressSpace bookkeeping.",
     ),
     "NtUnmapViewOfSection": (
         TESTED,
-        "Process handle ownership, lifecycle/refcount and error writeback paths covered.",
+        "Process handle ownership, lifecycle/refcount and error writeback paths covered; "
+        "SEC_NO_CHANGE views still unmap (ordinary sections are not MiSecureVirtualMemory-"
+        "secured), while NtFreeVirtualMemory keeps refusing view ranges.",
     ),
     # ---- files (src/file_system.cpp) -------------------------------------
     "NtCreateFile": (

@@ -367,7 +367,7 @@ WD_TEST(section_create_validates_arguments) {
     WD_CHECK_EQ(manager.section_count(), 0u);
 }
 
-WD_TEST(section_no_change_attribute_is_recorded_without_enforcement) {
+WD_TEST(section_no_change_rejects_protection_changes_but_allows_unmap) {
     AddressSpace space;
     SectionManager manager(space);
     const std::uint32_t attributes = abi::kSecCommit | abi::kSecNoChange;
@@ -377,18 +377,90 @@ WD_TEST(section_no_change_attribute_is_recorded_without_enforcement) {
     SectionInfo info;
     WD_CHECK_EQ(manager.query_section(handle, info), kStatusSuccess);
     WD_CHECK_EQ(info.allocation_attributes, attributes);
-    // The prototype records the constraint but does not reject changes yet.
-    std::uint32_t old_protection = 0;
-    std::uint64_t base = 0;
-    std::uint64_t size = kPage;
+
     ViewInfo view;
     WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &view), kStatusSuccess);
-    base = view.base_address;
-    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+    WD_CHECK_EQ(view.allocation_attributes, attributes);
+    WD_CHECK_EQ(view.page_protection, kPageReadOnly);
+
+    // Any different protection on a SEC_NO_CHANGE view fails with
+    // STATUS_INVALID_PAGE_PROTECTION, even when the target protection is
+    // compatible with the section maximum (the secured-VAD check runs before
+    // the section compatibility rules). The caller's values are untouched.
+    const std::uint32_t rejected[] = {
+        kPageReadWrite, kPageWriteCopy, kPageExecuteRead, kPageExecute,
+        kPageNoAccess, kPageExecuteReadWrite, kPageExecuteWriteCopy};
+    for (std::uint32_t protection : rejected) {
+        std::uint64_t base = view.base_address;
+        std::uint64_t size = kPage;
+        std::uint32_t old_protection = 0xDEADBEEFu;
+        WD_CHECK_EQ(manager.protect_view(&base, &size, protection, &old_protection),
+                    kStatusInvalidPageProtection);
+        WD_CHECK_EQ(base, view.base_address);
+        WD_CHECK_EQ(size, kPage);
+        WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    }
+    // A one-byte subrange is a protection change too.
+    std::uint64_t sub_base = view.base_address + 0x20;
+    std::uint64_t sub_size = 8;
+    std::uint32_t old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&sub_base, &sub_size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+
+    // Asking for the protection the view already has is a successful no-op:
+    // the range is page-rounded and the current protection is reported.
+    std::uint64_t same_base = view.base_address + 0x20;
+    std::uint64_t same_size = 8;
+    old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&same_base, &same_size, kPageReadOnly, &old_protection),
                 kStatusSuccess);
+    WD_CHECK_EQ(same_base, view.base_address);
+    WD_CHECK_EQ(same_size, kPage);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+    ViewInfo after;
+    WD_CHECK_EQ(manager.query_view(view.base_address + 0x40, after), kStatusSuccess);
+    WD_CHECK_EQ(after.page_protection, kPageReadOnly);
+    WD_CHECK_EQ(after.requested_protection, kPageReadOnly);
+    MemoryInfo memory;
+    WD_CHECK_EQ(space.query(view.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+
+    // Access is still governed by the effective page protection.
+    std::uint8_t byte = 0;
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, &byte, 1), kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, &byte, 1), kStatusSuccess);
+
+    // Every view of the section is locked, not only the first one.
+    ViewInfo writable;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadWrite), &writable),
+                kStatusSuccess);
+    const std::uint8_t value = 0x5A;
+    WD_CHECK_EQ(manager.write_view(writable.base_address, 0, &value, 1), kStatusSuccess);
+    std::uint64_t second_base = writable.base_address;
+    std::uint64_t second_size = kPage;
+    old_protection = 0;
+    WD_CHECK_EQ(manager.protect_view(&second_base, &second_size, kPageReadOnly, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0u);
+    second_base = writable.base_address;
+    second_size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&second_base, &second_size, kPageReadWrite, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(second_base, writable.base_address);
+    WD_CHECK_EQ(second_size, kPage);
+    WD_CHECK_EQ(old_protection, kPageReadWrite);
+
+    // Unmapping a SEC_NO_CHANGE view is allowed. The section body survives
+    // while another view or handle keeps it alive and goes away afterwards.
+    WD_CHECK_EQ(manager.unmap_view(writable.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 1u);
     WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
     WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
     WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
+    WD_CHECK_EQ(space.query(view.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.state, RegionState::Free);
 }
 
 WD_TEST(section_duplicate_handle_survives_source_close_and_keeps_views_alive) {
@@ -3723,6 +3795,380 @@ WD_TEST(section_protect_view_ntprotect_routing) {
     WD_CHECK_EQ(image_manager.close_handle(image_handle), kStatusSuccess);
     WD_CHECK_EQ(image_manager.section_count(), 0u);
     WD_CHECK_EQ(image_manager.view_count(), 0u);
+}
+
+// SEC_NO_CHANGE creation rules (SEC_IMAGE combination rejected, file-backed
+// non-image sections accepted) and the NtProtectVirtualMemory route.
+WD_TEST(section_no_change_image_rule_file_backed_and_syscall_route) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::vector<std::uint8_t> pe = make_test_pe_bytes();
+
+    // SEC_IMAGE cannot be combined with SEC_NO_CHANGE: NtCreateSection rejects
+    // the combination with STATUS_INVALID_PARAMETER and creates nothing.
+    std::uint64_t handle = 0x1234;
+    WD_CHECK_EQ(manager.create_file_section(pe, 0, 0, kPageExecuteRead,
+                                            abi::kSecImage | abi::kSecNoChange, &handle),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(handle, 0x1234ull);
+    WD_CHECK_EQ(manager.create_file_section(pe, 0, 0, kPageReadOnly,
+                                            abi::kSecImageNoExecute | abi::kSecNoChange, &handle),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(handle, 0x1234ull);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    // Without the conflicting attribute the same image is accepted.
+    WD_CHECK_EQ(manager.create_file_section(pe, 0, 0, kPageExecuteRead, abi::kSecImage, &handle),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+
+    // Non-image file-backed sections may carry SEC_NO_CHANGE; their views are
+    // locked exactly like pagefile-section views.
+    const std::vector<std::uint8_t> file_bytes =
+        make_pattern(2 * static_cast<std::size_t>(kPage), 21);
+    WD_CHECK_EQ(manager.create_file_section(
+                    file_bytes, 0, 0, kPageReadWrite,
+                    abi::kSecFile | abi::kSecCommit | abi::kSecNoChange, &handle),
+                kStatusSuccess);
+    SectionInfo info;
+    WD_CHECK_EQ(manager.query_section(handle, info), kStatusSuccess);
+    WD_CHECK_EQ(info.kind, SectionKind::File);
+    WD_CHECK_EQ(info.allocation_attributes & abi::kSecNoChange, abi::kSecNoChange);
+    WD_CHECK_EQ(info.maximum_size, 2 * kPage);
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &view), kStatusSuccess);
+    std::uint64_t base = view.base_address + 0x10;
+    std::uint64_t size = 0x20;
+    std::uint32_t old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    base = view.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+    std::uint8_t byte = 0;
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, &byte, 1),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, &byte, 1), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+
+    // End-to-end through NtCreateSection / NtMapViewOfSection /
+    // NtProtectVirtualMemory / NtUnmapViewOfSection.
+    ResolverState state;
+    state.bytes = pe;
+    SectionServicesOptions options;
+    options.file_resolver = &resolver_callback;
+    options.file_resolver_context = &state;
+    ServiceEnv env(options);
+    SectionManager& service_manager = env.services.manager();
+    std::uint64_t image_handle = 0x7777;
+    WD_CHECK_EQ(svc_create(env, addr_of(&image_handle), 0, kPageExecuteRead,
+                           abi::kSecImage | abi::kSecNoChange, 0, 7),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(image_handle, 0x7777ull);
+    WD_CHECK_EQ(service_manager.section_count(), 0u);
+
+    std::uint64_t page_handle = 0;
+    const std::uint64_t max_size = 2 * kPage;
+    WD_CHECK_EQ(svc_create(env, addr_of(&page_handle), addr_of(&max_size), kPageReadWrite,
+                           abi::kSecCommit | abi::kSecNoChange, 0, 0),
+                kStatusSuccess);
+    WD_CHECK(page_handle >= kSectionHandleBase);
+    std::uint64_t view_base = 0;
+    std::uint64_t view_size = 0;
+    WD_CHECK_EQ(svc_map(env, page_handle, view_base, view_size, nullptr, abi::kMemCommit,
+                        kPageReadOnly),
+                kStatusSuccess);
+    WD_CHECK(view_base != 0 && view_base % kGran == 0);
+    WD_CHECK_EQ(view_size, max_size);
+
+    // A different protection is rejected with STATUS_INVALID_PAGE_PROTECTION;
+    // the guest values are left untouched.
+    std::uint64_t region_base = view_base + 0x30;
+    std::uint64_t region_size = 0x20;
+    std::uint32_t old = 0xDEADBEEFu;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageReadWrite, &old),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(region_base, view_base + 0x30);
+    WD_CHECK_EQ(region_size, 0x20);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+    region_base = view_base;
+    region_size = kPage;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageNoAccess, &old),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old, 0xDEADBEEFu);
+
+    // The same protection is a no-op success with page-rounded outputs.
+    region_base = view_base + 0x30;
+    region_size = 0x20;
+    WD_CHECK_EQ(svc_protect(env, region_base, region_size, kPageReadOnly, &old),
+                kStatusSuccess);
+    WD_CHECK_EQ(region_base, view_base);
+    WD_CHECK_EQ(region_size, kPage);
+    WD_CHECK_EQ(old, kPageReadOnly);
+    // The pages kept their protection: a write through the view still faults.
+    std::uint8_t value = 0x33;
+    WD_CHECK_EQ(service_manager.write_view(view_base, 0, &value, 1),
+                kStatusAccessViolation);
+    MemoryInfo memory;
+    WD_CHECK_EQ(env.kernel.address_space().query(view_base, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    WD_CHECK_EQ(memory.type, kMemMapped);
+
+    WD_CHECK_EQ(svc_unmap(env, view_base), kStatusSuccess);
+    WD_CHECK_EQ(service_manager.close_handle(page_handle), kStatusSuccess);
+    WD_CHECK_EQ(service_manager.section_count(), 0u);
+    WD_CHECK_EQ(service_manager.view_count(), 0u);
+}
+
+// SEC_NO_CHANGE as a map-time AllocationType flag locks only the view that
+// carried the flag; invalid AllocationType combinations keep their old errors.
+WD_TEST(section_no_change_map_time_allocation_flag_locks_only_that_view) {
+    AddressSpace space;
+    SectionManager manager(space);
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_pagefile_section(kPageReadWrite, 2 * kPage, abi::kSecCommit,
+                                                &handle),
+                kStatusSuccess);
+    SectionInfo info;
+    WD_CHECK_EQ(manager.query_section(handle, info), kStatusSuccess);
+    WD_CHECK_EQ(info.allocation_attributes, abi::kSecCommit);
+
+    // SEC_NO_CHANGE in AllocationType locks this view even though the section
+    // was not created with SEC_NO_CHANGE.
+    MapViewRequest locked_request = request_for(handle, kPageReadOnly);
+    locked_request.allocation_type = abi::kMemCommit | abi::kSecNoChange;
+    ViewInfo locked;
+    WD_CHECK_EQ(manager.map_view(locked_request, &locked), kStatusSuccess);
+    WD_CHECK_EQ(locked.allocation_type, abi::kMemCommit | abi::kSecNoChange);
+    WD_CHECK_EQ(locked.allocation_attributes & abi::kSecNoChange, 0u);
+    WD_CHECK_EQ(locked.page_protection, kPageReadOnly);
+    std::uint64_t base = locked.base_address + 0x100;
+    std::uint64_t size = 0x200;
+    std::uint32_t old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    base = locked.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+
+    // A second view of the same section mapped without the flag is not locked.
+    ViewInfo normal;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &normal), kStatusSuccess);
+    WD_CHECK_EQ(normal.allocation_type, abi::kMemCommit);
+    base = normal.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+    const std::uint8_t value = 0x77;
+    WD_CHECK_EQ(manager.write_view(normal.base_address, 0, &value, 1), kStatusSuccess);
+    std::uint8_t read_back = 0;
+    WD_CHECK_EQ(manager.read_view(normal.base_address, 0, &read_back, 1), kStatusSuccess);
+    WD_CHECK_EQ(read_back, value);
+    // The locked view still sees its page as read-only.
+    WD_CHECK_EQ(manager.write_view(locked.base_address, 0, &read_back, 1),
+                kStatusAccessViolation);
+    WD_CHECK_EQ(manager.read_view(locked.base_address, 0, &read_back, 1), kStatusSuccess);
+    WD_CHECK_EQ(read_back, value);
+
+    // AllocationType == SEC_NO_CHANGE alone (no MEM_COMMIT) is accepted as
+    // well: real NtMapViewOfSection accepts the flag, and ntdll maps some
+    // sections with AllocationType == 0.
+    MapViewRequest flag_only_request = request_for(handle, kPageReadOnly);
+    flag_only_request.allocation_type = abi::kSecNoChange;
+    ViewInfo flag_only;
+    WD_CHECK_EQ(manager.map_view(flag_only_request, &flag_only), kStatusSuccess);
+    WD_CHECK_EQ(flag_only.allocation_type, abi::kSecNoChange);
+    base = flag_only.base_address;
+    size = kPage;
+    old_protection = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0u);
+
+    // Invalid allocation types keep their old errors: an unknown bit, a flag
+    // without MEM_COMMIT, and MEM_RESERVE still fail.
+    MapViewRequest bad = request_for(handle, kPageReadOnly);
+    bad.allocation_type = abi::kMemCommit | abi::kSecNoChange | 0x80u;
+    WD_CHECK_EQ(manager.map_view(bad), kStatusInvalidParameter);
+    bad = request_for(handle, kPageReadOnly);
+    bad.allocation_type = abi::kMemTopDown | abi::kSecNoChange;
+    WD_CHECK_EQ(manager.map_view(bad), kStatusInvalidParameter);
+    bad = request_for(handle, kPageReadOnly);
+    bad.allocation_type = abi::kMemReserve | abi::kSecNoChange;
+    WD_CHECK_EQ(manager.map_view(bad), kStatusNotSupported);
+    bad = request_for(handle, kPageReadOnly);
+    bad.allocation_type = abi::kMemCommit | abi::kSecNoChange | 0x10000u;
+    WD_CHECK_EQ(manager.map_view(bad), kStatusInvalidParameter);
+
+    // MEM_TOP_DOWN and MEM_DIFFERENT_IMAGE_BASE_OK combine with the flag.
+    MapViewRequest top_down = request_for(handle, kPageReadOnly);
+    top_down.allocation_type = abi::kMemCommit | abi::kMemTopDown | abi::kSecNoChange;
+    ViewInfo placed;
+    WD_CHECK_EQ(manager.map_view(top_down, &placed), kStatusSuccess);
+    WD_CHECK_EQ(placed.allocation_type, top_down.allocation_type);
+    WD_CHECK_EQ(placed.base_address % kGran, 0ull);
+    base = placed.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    // locked, normal, flag-only and top-down views are all still mapped.
+    WD_CHECK_EQ(manager.view_count(), 4u);
+
+    // The map-time flag also locks an image view: a protection change that the
+    // image loader would normally be allowed to make is rejected before the
+    // image rules run.
+    const std::vector<std::uint8_t> pe = make_test_pe_bytes();
+    std::uint64_t image_handle = 0;
+    WD_CHECK_EQ(manager.create_file_section(pe, 0, 0, kPageExecuteRead, abi::kSecImage,
+                                            &image_handle),
+                kStatusSuccess);
+    MapViewRequest image_locked_request = request_for(image_handle, kPageExecuteRead);
+    image_locked_request.allocation_type = abi::kMemCommit | abi::kSecNoChange;
+    ViewInfo image_locked;
+    WD_CHECK_EQ(manager.map_view(image_locked_request, &image_locked), kStatusSuccess);
+    WD_CHECK_EQ(image_locked.page_protection, kPageExecuteRead);
+    WD_CHECK_EQ(image_locked.size, 0x5000ull);
+    base = image_locked.base_address + kPage;
+    size = kPage;
+    old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    base = image_locked.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteRead, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(old_protection, kPageExecuteRead);
+
+    // Unmapping stays allowed for every view, whether the lock came from the
+    // section or from the map-time flag.
+    WD_CHECK_EQ(manager.unmap_view(image_locked.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(placed.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(flag_only.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(normal.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(locked.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(image_handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
+}
+
+// Error precedence and range boundaries for protect_view() on a SEC_NO_CHANGE
+// view: argument validation, range checks and the secured-VAD check run in
+// that order; a same-protection request is a rounded no-op.
+WD_TEST(section_no_change_protect_view_validation_and_boundaries) {
+    AddressSpace space;
+    SectionManager manager(space);
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_pagefile_section(
+                    kPageReadWrite, 2 * kPage, abi::kSecCommit | abi::kSecNoChange, &handle),
+                kStatusSuccess);
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &view), kStatusSuccess);
+    WD_CHECK_EQ(view.size, 2 * kPage);
+    std::uint64_t base = 0;
+    std::uint64_t size = 0;
+    std::uint32_t old_protection = 0;
+
+    // Argument validation keeps its precedence over the SEC_NO_CHANGE rule.
+    WD_CHECK_EQ(manager.protect_view(nullptr, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.protect_view(&base, nullptr, kPageReadWrite, &old_protection),
+                kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, nullptr),
+                kStatusInvalidParameter);
+    base = view.base_address;
+    size = 0;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidParameter);
+    base = view.base_address;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, 0x1234u, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0u);
+
+    // Range errors are reported before the secured-VAD check: a request that
+    // leaves the view is NOT_SUPPORTED and a start outside the view is
+    // NOT_MAPPED_VIEW, even when the requested protection differs.
+    base = view.base_address + kPage;
+    size = 2 * kPage;
+    old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old_protection),
+                kStatusNotSupported);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    base = view.base_address + 3 * kPage;
+    size = kPage;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageNoAccess, &old_protection),
+                kStatusNotMappedView);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+
+    // A range starting inside the view and ending exactly at the view end is
+    // accepted (and, for the same protection, a no-op).
+    base = view.base_address + kPage + 0x10;
+    size = kPage - 0x10;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(base, view.base_address + kPage);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+
+    // Unaligned start inside the view: rounded down/up; a different protection
+    // is still rejected with INVALID_PAGE_PROTECTION.
+    base = view.base_address + kPage + 0x21;
+    size = 0x10;
+    old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageExecuteRead, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    base = view.base_address + kPage + 0x21;
+    size = 0x10;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadOnly, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(base, view.base_address + kPage);
+    WD_CHECK_EQ(size, kPage);
+    WD_CHECK_EQ(old_protection, kPageReadOnly);
+
+    // The view's whole range still carries its original protection.
+    MemoryInfo memory;
+    for (std::uint64_t offset = 0; offset < 2 * kPage; offset += kPage) {
+        WD_CHECK_EQ(space.query(view.base_address + offset, memory), kStatusSuccess);
+        WD_CHECK_EQ(memory.protection, kPageReadOnly);
+    }
+    // A protection change spanning the entire view is rejected too and leaves
+    // the caller's values and the page protections untouched.
+    base = view.base_address;
+    size = 2 * kPage;
+    old_protection = 0xDEADBEEFu;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusInvalidPageProtection);
+    WD_CHECK_EQ(base, view.base_address);
+    WD_CHECK_EQ(size, 2 * kPage);
+    WD_CHECK_EQ(old_protection, 0xDEADBEEFu);
+    WD_CHECK_EQ(space.query(view.base_address, memory), kStatusSuccess);
+    WD_CHECK_EQ(memory.protection, kPageReadOnly);
+
+    // Unmapping remains allowed; releasing/decommitting a view range through
+    // AddressSpace stays refused, and SEC_NO_CHANGE does not change that.
+    std::uint64_t release_base = view.base_address;
+    std::uint64_t release_size = 0;
+    WD_CHECK_EQ(space.free(&release_base, &release_size, kMemRelease),
+                kStatusFreeVmNotAtBase);
+    std::uint64_t decommit_base = view.base_address;
+    std::uint64_t decommit_size = kPage;
+    WD_CHECK_EQ(space.free(&decommit_base, &decommit_size, kMemDecommit),
+                kStatusNotSupported);
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+    WD_CHECK_EQ(manager.view_count(), 0u);
 }
 
 }  // namespace
