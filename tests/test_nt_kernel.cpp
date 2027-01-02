@@ -28,6 +28,7 @@ constexpr std::uint16_t kSsnFree = 0x12;
 constexpr std::uint16_t kSsnProtect = 0x13;
 constexpr std::uint16_t kSsnQueryVm = 0x14;
 constexpr std::uint16_t kSsnQuerySi = 0x15;
+constexpr std::uint16_t kSsnQuerySiEx = 0x16;
 
 std::uint64_t addr_of(const void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
@@ -78,6 +79,11 @@ std::uint32_t get_u32(const std::byte* raw, std::size_t offset) {
     return value;
 }
 
+std::uint16_t get_u16(const std::byte* raw, std::size_t offset) {
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(raw[offset]) |
+                                      (static_cast<std::uint16_t>(raw[offset + 1]) << 8));
+}
+
 std::uint64_t get_u64(const std::byte* raw, std::size_t offset) {
     std::uint64_t value = 0;
     for (std::size_t i = 0; i < 8; ++i) {
@@ -92,7 +98,7 @@ WD_TEST(nt_kernel_registers_builtin_handlers_by_name) {
     NtKernel kernel;
     // 9 core services + 9 unique synchronization services + 4 section services
     // + 7 unique file services (NtClose is shared and registered once).
-    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(29));
+    WD_CHECK_EQ(kernel.syscalls().handler_count(), std::size_t(30));
     WD_CHECK_EQ(kernel.syscalls().bound_count(), std::size_t(0));
     WD_CHECK(kernel.syscalls().find("NtTerminateProcess") == nullptr);  // registered, not yet bound
 
@@ -292,6 +298,51 @@ WD_TEST(nt_kernel_serves_allocate_query_protect_decommit_release_roundtrip) {
     WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(0));
     WD_CHECK_EQ(kernel.address_space().query(0x10000000, info), kStatusSuccess);
     WD_CHECK(info.state == RegionState::Free);
+}
+
+WD_TEST(nt_kernel_commit_only_null_base_allocates_and_releases) {
+    NtKernel kernel;
+    const BindReport bound = bind_all(kernel);
+    WD_CHECK_EQ(bound.bound, std::size_t(6));
+
+    // Real ntdll uses MEM_COMMIT alone with a null output base while resolving
+    // registry values. The kernel must pick an address and own the allocation.
+    std::uint64_t base = 0;
+    std::uint64_t size = 0x1000;
+    Invocation alloc = invoke(kernel, kSsnAllocate,
+                              {kCurrentProcessHandle, addr_of(&base), 0, addr_of(&size),
+                               kMemCommit, kPageReadWrite, 0, 0},
+                              0x6000);
+    WD_CHECK(alloc.outcome.dispatched);
+    WD_CHECK_EQ(alloc.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(alloc.frame.pc, std::uint64_t(0x6004));
+    WD_CHECK_EQ(base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(size, std::uint64_t(0x1000));
+    MemoryInfo info;
+    WD_CHECK_EQ(kernel.address_space().query(base, info), kStatusSuccess);
+    WD_CHECK(info.state == RegionState::Commit);
+    WD_CHECK_EQ(info.allocation_base, base);
+    WD_CHECK_EQ(info.protection, kPageReadWrite);
+    WD_CHECK_EQ(info.allocation_protection, kPageReadWrite);
+
+    std::uint64_t release_base = base;
+    std::uint64_t release_size = 0;
+    Invocation release = invoke(kernel, kSsnFree,
+                                {kCurrentProcessHandle, addr_of(&release_base),
+                                 addr_of(&release_size), kMemRelease, 0, 0, 0, 0},
+                                0x7000);
+    WD_CHECK_EQ(release.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(0));
+
+    // Commit-only with an explicit hint in free space is still rejected.
+    std::uint64_t hinted = 0x30000;
+    std::uint64_t hinted_size = 0x1000;
+    Invocation conflict = invoke(kernel, kSsnAllocate,
+                                 {kCurrentProcessHandle, addr_of(&hinted), 0, addr_of(&hinted_size),
+                                  kMemCommit, kPageReadWrite, 0, 0},
+                                 0x8000);
+    WD_CHECK_EQ(conflict.outcome.result, std::uint64_t(kStatusConflictingAddresses));
+    WD_CHECK_EQ(kernel.address_space().region_count(), std::size_t(0));
 }
 
 WD_TEST(nt_kernel_terminate_process_checks_handle_and_records_exit_status) {
@@ -640,7 +691,7 @@ WD_TEST(nt_kernel_query_system_information_serves_basic_class_with_custom_config
     WD_CHECK_EQ(capture.count, std::size_t(0));
 
     // Unsupported class: bound handler answers NOT_IMPLEMENTED and is traced.
-    r = invoke(kernel, kSsnQuerySi, {1, 0, 0, 0, 0, 0, 0, 0}, 0x7000);
+    r = invoke(kernel, kSsnQuerySi, {0xFFFF, 0, 0, 0, 0, 0, 0, 0}, 0x7000);
     WD_CHECK(r.outcome.dispatched);
     WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusNotImplemented));
     WD_CHECK_EQ(capture.count, std::size_t(1));
@@ -661,6 +712,97 @@ WD_TEST(nt_kernel_query_system_information_serves_basic_class_with_custom_config
     WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
     WD_CHECK_EQ(base, std::uint64_t(0x40000));
     WD_CHECK_EQ(size, std::uint64_t(0x8000));
+}
+
+WD_TEST(nt_kernel_query_system_information_serves_manufacturing_class) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQuerySystemInformation", kSsnQuerySi}}).bound,
+                std::size_t(1));
+
+    // SystemManufacturingInformation (157) is queried twice by smss.exe: once
+    // for the required length and then into a heap buffer of that size.
+    std::byte manufacturing[24];
+    std::memset(manufacturing, 0xAA, sizeof(manufacturing));
+    std::uint64_t return_length = 0x1122334455667788ull;
+    Invocation r = invoke(kernel, kSsnQuerySi,
+                          {0x9d, 0, 0, addr_of(&return_length), 0, 0, 0, 0});
+    WD_CHECK(r.outcome.dispatched);
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    // ReturnLength is a ULONG pointer: only its low four bytes are written.
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 0), std::uint32_t(24));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 4), std::uint32_t(0x11223344));
+
+    // A short buffer reports the same required length without touching it.
+    return_length = 0;
+    r = invoke(kernel, kSsnQuerySi,
+               {0x9d, addr_of(manufacturing), 23, addr_of(&return_length), 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    WD_CHECK_EQ(return_length, std::uint64_t(24));
+    WD_CHECK_EQ(static_cast<unsigned>(manufacturing[0]), 0xAAu);
+
+    // A full-sized buffer receives a zeroed retail configuration: Options=0,
+    // an empty UNICODE_STRING and no profile name.
+    r = invoke(kernel, kSsnQuerySi,
+               {0x9d, addr_of(manufacturing), 24, addr_of(&return_length), 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(return_length, std::uint64_t(24));
+    for (std::byte value : manufacturing) {
+        WD_CHECK_EQ(static_cast<unsigned>(value), 0u);
+    }
+    // ReturnLength is optional.
+    r = invoke(kernel, kSsnQuerySi, {0x9d, addr_of(manufacturing), 24, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    // A sufficient length with a NULL output buffer is an access violation.
+    r = invoke(kernel, kSsnQuerySi, {0x9d, 0, 24, 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusAccessViolation));
+}
+
+WD_TEST(nt_kernel_query_system_information_ex_returns_empty_power_actions) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQuerySystemInformationEx", kSsnQuerySiEx}}).bound,
+                std::size_t(1));
+    std::uint64_t input = 0;
+    std::uint64_t return_length = 0;
+    // smss.exe first asks for the required byte count with output=NULL/length=0
+    // and expects STATUS_BUFFER_TOO_SMALL plus a ULONG ReturnLength.
+    Invocation r = invoke(kernel, kSsnQuerySiEx,
+                          {0xe6, addr_of(&input), 8, 0, 0, addr_of(&return_length), 0, 0});
+    WD_CHECK(r.outcome.dispatched);
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusBufferTooSmall));
+    WD_CHECK_EQ(return_length, std::uint64_t(4));
+    // A short output buffer reports the same requirement without writing it.
+    return_length = 0;
+    r = invoke(kernel, kSsnQuerySiEx,
+               {0xe6, addr_of(&input), 8, addr_of(&input), 3, addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusBufferTooSmall));
+    WD_CHECK_EQ(return_length, std::uint64_t(4));
+    // With ReturnLength-sized storage the empty action list is zero-terminated.
+    return_length = 0;
+    r = invoke(kernel, kSsnQuerySiEx,
+               {0xe6, addr_of(&input), 8, addr_of(&input), 4, addr_of(&return_length), 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(input, std::uint64_t(0));
+    WD_CHECK_EQ(return_length, std::uint64_t(4));
+}
+
+WD_TEST(nt_kernel_alpc_associate_completion_port_is_accepted) {
+    NtKernel kernel;
+    constexpr std::uint16_t kSsnAlpcSetInformation = 0x1f;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtAlpcSetInformation", kSsnAlpcSetInformation}}).bound,
+                std::size_t(1));
+    std::uint64_t association[2] = {0x88, 0x1234};
+    Invocation r = invoke(kernel, kSsnAlpcSetInformation,
+                          {0x50000118, 2, addr_of(association), 16, 0, 0, 0, 0});
+    WD_CHECK(r.outcome.dispatched);
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    // Only the 16-byte associate-completion-port layout is handled in this
+    // prototype; malformed calls must not report success.
+    r = invoke(kernel, kSsnAlpcSetInformation,
+               {0x50000118, 2, addr_of(association), 8, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    r = invoke(kernel, kSsnAlpcSetInformation,
+               {0x50000118, 99, addr_of(association), 16, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusNotImplemented));
 }
 
 WD_TEST(nt_kernel_traces_unbound_services_and_keeps_working_then) {
@@ -709,6 +851,88 @@ WD_TEST(nt_kernel_traces_unbound_services_and_keeps_working_then) {
     WD_CHECK(kernel.termination_requested());
     WD_CHECK_EQ(kernel.exit_status(), std::uint32_t(3));
     WD_CHECK_EQ(capture.count, std::size_t(1));
+}
+
+WD_TEST(nt_kernel_query_system_information_numa_map_returns_ulong_length) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQuerySystemInformation", kSsnQuerySi}}).bound,
+                std::size_t(1));
+
+    std::uint64_t return_length = 0x1122334455667788ull;
+    Invocation r = invoke(kernel, kSsnQuerySi,
+                          {0x37, 0, 0, addr_of(&return_length), 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 0),
+                std::uint32_t(0x408));
+    // NtQuerySystemInformation takes a PULONG ReturnLength, not a PSIZE_T.
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 4),
+                std::uint32_t(0x11223344));
+
+    std::byte map[0x408];
+    std::memset(map, 0xAA, sizeof(map));
+    r = invoke(kernel, kSsnQuerySi, {0x37, addr_of(map), sizeof(map), addr_of(&return_length),
+                                      0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 0),
+                std::uint32_t(0x408));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 4),
+                std::uint32_t(0x11223344));
+}
+
+WD_TEST(nt_kernel_query_system_information_reports_arm64_processor_information) {
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtQuerySystemInformation", kSsnQuerySi}}).bound,
+                std::size_t(1));
+
+    // Windows 11 smss.exe asks for class 1 (SystemProcessorInformation) with a
+    // 12-byte buffer and chooses its native ARM64 startup path from the result.
+    std::uint64_t return_length = 0x1122334455667788ull;
+    std::byte info[12];
+    std::memset(info, 0xAA, sizeof(info));
+    Invocation r = invoke(kernel, kSsnQuerySi,
+                          {1, addr_of(info), sizeof(info), addr_of(&return_length),
+                           0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK_EQ(get_u16(info, 0), std::uint16_t(12));  // PROCESSOR_ARCHITECTURE_ARM64
+    WD_CHECK_EQ(get_u16(info, 2), std::uint16_t(0));   // processor level
+    WD_CHECK_EQ(get_u16(info, 4), std::uint16_t(0));   // processor revision
+    WD_CHECK_EQ(get_u16(info, 6), std::uint16_t(1));   // maximum processors
+    WD_CHECK_EQ(get_u32(info, 8), std::uint32_t(0));   // feature bits
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 0),
+                std::uint32_t(12));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 4),
+                std::uint32_t(0x11223344));
+
+    // A short buffer is rejected, but the caller still learns the required size.
+    return_length = 0;
+    r = invoke(kernel, kSsnQuerySi,
+               {1, addr_of(info), sizeof(info) - 1, addr_of(&return_length), 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusInfoLengthMismatch));
+    WD_CHECK_EQ(get_u32(reinterpret_cast<std::byte*>(&return_length), 0),
+                std::uint32_t(12));
+
+    // ReturnLength is optional; a null buffer with a sufficient length fails.
+    r = invoke(kernel, kSsnQuerySi, {1, 0, sizeof(info), 0, 0, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusAccessViolation));
+}
+
+WD_TEST(nt_kernel_close_handle_delegates_to_builtin_sync_manager) {
+    constexpr std::uint16_t kSsnCreateEvent = 0x30;
+    NtKernel kernel;
+    WD_CHECK_EQ(bind_kernel(kernel, {{"NtCreateEvent", kSsnCreateEvent}}).bound,
+                std::size_t(1));
+    std::uint64_t handle = 0;
+    const Invocation r = invoke(kernel, kSsnCreateEvent,
+                                {addr_of(&handle), 0, 0, 0, 1, 0, 0, 0});
+    WD_CHECK_EQ(r.outcome.result, std::uint64_t(kStatusSuccess));
+    WD_CHECK(handle != 0);
+    WD_CHECK_EQ(kernel.close_handle(handle), std::uint64_t(kStatusSuccess));
+    WD_CHECK(!kernel.sync_services().objects().is_open(
+        static_cast<ObjectManager::Handle>(handle)));
+    // The host front-end uses INVALID_HANDLE to decide whether to try its own
+    // file-service fallback; a real close result must be distinguishable.
+    WD_CHECK_EQ(kernel.close_handle(handle), std::uint64_t(kStatusInvalidHandle));
+    WD_CHECK_EQ(kernel.close_handle(0x7ffffff0), std::uint64_t(kStatusInvalidHandle));
 }
 
 WD_TEST(nt_kernel_routes_nt_close_across_service_families) {

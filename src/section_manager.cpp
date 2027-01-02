@@ -4,6 +4,8 @@
 #include "windroid/section_manager.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -395,7 +397,7 @@ std::uint32_t SectionManager::create_pagefile_section(std::uint32_t page_protect
     }
     constexpr std::uint32_t kKnownAttributes =
         abi::kSecFile | abi::kSecImage | abi::kSecNoCache | abi::kSecReserve |
-        abi::kSecCommit | abi::kSecWriteCombine | abi::kSecLargePages |
+        abi::kSecCommit | abi::kSecNoChange | abi::kSecWriteCombine | abi::kSecLargePages |
         abi::kSecProtectedImage;
     if ((allocation_attributes & ~kKnownAttributes) != 0) {
         return kStatusNotSupported;
@@ -404,6 +406,9 @@ std::uint32_t SectionManager::create_pagefile_section(std::uint32_t page_protect
          (abi::kSecImage | abi::kSecFile | abi::kSecProtectedImage | abi::kSecNoCache)) != 0) {
         return kStatusInvalidParameter;
     }
+    // SEC_NO_CHANGE is recorded with the section. Its protection constraints
+    // are not enforced by this single-threaded prototype yet; smss.exe creates
+    // its initial process-parameter section with SEC_COMMIT|SEC_NO_CHANGE.
     if ((allocation_attributes &
          (abi::kSecReserve | abi::kSecLargePages | abi::kSecWriteCombine)) != 0) {
         return kStatusNotSupported;
@@ -608,6 +613,25 @@ std::uint32_t SectionManager::close_handle(std::uint64_t handle) {
     return kStatusSuccess;
 }
 
+std::uint32_t SectionManager::duplicate_handle(std::uint64_t handle,
+                                               std::uint32_t desired_access,
+                                               std::uint64_t* duplicate) {
+    Impl& d = *impl_;
+    if (duplicate == nullptr) {
+        return kStatusInvalidParameter;
+    }
+    auto it = d.handles.find(handle);
+    if (it == d.handles.end()) {
+        return kStatusInvalidHandle;
+    }
+    const std::uint64_t new_handle = d.next_handle;
+    d.next_handle += 4;
+    ++it->second.section->handle_references;
+    d.handles.emplace(new_handle, HandleEntry{it->second.section, desired_access});
+    *duplicate = new_handle;
+    return kStatusSuccess;
+}
+
 std::uint32_t SectionManager::open_section(std::u16string_view name,
                                            std::uint32_t desired_access,
                                            std::uint64_t* handle) {
@@ -664,12 +688,11 @@ std::uint32_t SectionManager::map_view(const MapViewRequest& request, ViewInfo* 
         abi::kMemTopDown | abi::kMemDifferentImageBaseOk;
     const std::uint32_t remaining = request.allocation_type &
                                     ~(abi::kMemReserve | kAllowedAllocationFlags);
-    // Pagefile views must ask for MEM_COMMIT explicitly. Image and file views
-    // may omit it: the real Windows loader maps KnownDlls images with only
-    // MEM_DIFFERENT_IMAGE_BASE_OK in AllocationType, and the resource loader
-    // maps data-file sections with AllocationType == 0.
-    if (remaining != abi::kMemCommit &&
-        !(section->kind != SectionKind::Pagefile && remaining == 0)) {
+    // ntdll maps anonymous pagefile-backed sections with AllocationType == 0
+    // (for example its loader-owned 0x530-byte process bookkeeping block).
+    // Windows therefore accepts an omitted commit flag for every section kind;
+    // the view is committed according to the section's allocation attributes.
+    if (remaining != abi::kMemCommit && request.allocation_type != 0) {
         return kStatusInvalidParameter;
     }
     const std::uint64_t page = d.page_size;
@@ -1211,6 +1234,7 @@ std::uint64_t SectionServices::handle_create_section(SyscallCall& call) {
     const std::uint64_t protection_argument = call.arguments[4];
     const std::uint64_t attributes_argument = call.arguments[5];
     const std::uint64_t file_handle = call.arguments[6];
+    const bool trace_section = std::getenv("WN_TRACE_SECTION") != nullptr;
     (void)desired_access;
     if (handle_pointer == 0) {
         return kStatusInvalidParameter;
@@ -1234,6 +1258,31 @@ std::uint64_t SectionServices::handle_create_section(SyscallCall& call) {
             return kStatusInvalidParameter;
         }
         maximum_size = raw;
+    }
+    if (trace_section) {
+        std::uint32_t oa_length = 0;
+        std::uint64_t oa_root = 0;
+        std::uint64_t oa_name = 0;
+        if (object_attributes != 0) {
+            (void)read_guest_u32(object_attributes, oa_length);
+            (void)read_guest_u64(object_attributes + 8, oa_root);
+            (void)read_guest_u64(object_attributes + 16, oa_name);
+        }
+        std::fprintf(stderr,
+                     "[WNSEC] create handle_ptr=0x%llx access=0x%llx oa=0x%llx oa_len=0x%x "
+                     "oa_root=0x%llx oa_name=0x%llx max_ptr=0x%llx max=0x%llx "
+                     "protect=0x%llx attrs=0x%llx file=0x%llx\n",
+                     static_cast<unsigned long long>(handle_pointer),
+                     static_cast<unsigned long long>(desired_access),
+                     static_cast<unsigned long long>(object_attributes), oa_length,
+                     static_cast<unsigned long long>(oa_root),
+                     static_cast<unsigned long long>(oa_name),
+                     static_cast<unsigned long long>(maximum_size_pointer),
+                     static_cast<unsigned long long>(maximum_size),
+                     static_cast<unsigned long long>(protection_argument),
+                     static_cast<unsigned long long>(attributes_argument),
+                     static_cast<unsigned long long>(file_handle));
+        std::fflush(stderr);
     }
     std::u16string name;
     bool named = false;

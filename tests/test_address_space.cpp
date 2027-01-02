@@ -177,11 +177,6 @@ WD_TEST(address_space_allocate_validates_arguments) {
                 kStatusInvalidPageProtection);
     WD_CHECK_EQ(space.allocate(&base, &size, kMemCommit | kMemReserve, 0),
                 kStatusInvalidPageProtection);
-    // Commit-only cannot choose its own address.
-    WD_CHECK_EQ(space.allocate(&base, &size, kMemCommit, kPageReadWrite),
-                kStatusInvalidParameter);
-    WD_CHECK_EQ(space.region_count(), std::size_t(0));
-
     // Reservation hint is rounded down to 64 KB and then checked for overlap.
     base = 0x10008000;
     size = 0x1000;
@@ -197,6 +192,51 @@ WD_TEST(address_space_allocate_validates_arguments) {
     size = 0x20000;
     WD_CHECK_EQ(space.allocate(&base, &size, kMemReserve, 0), kStatusInvalidParameter);
     WD_CHECK_EQ(space.region_count(), std::size_t(1));
+}
+
+WD_TEST(address_space_commit_only_without_base_creates_a_committed_allocation) {
+    AddressSpace space;
+    // Observed in real Windows 11 ARM64 ntdll: RtlQueryRegistryValuesEx calls
+    // NtAllocateVirtualMemory(NULL, ..., MEM_COMMIT, PAGE_READWRITE) and expects
+    // a zeroed, writable buffer. A null base must therefore choose and commit
+    // a new allocation even when MEM_RESERVE was not passed.
+    std::uint64_t base = 0;
+    std::uint64_t size = 0x1234;
+    WD_CHECK_EQ(space.allocate(&base, &size, kMemCommit, kPageReadWrite), kStatusSuccess);
+    WD_CHECK_EQ(base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(size, std::uint64_t(0x2000));
+    WD_CHECK_EQ(space.region_count(), std::size_t(1));
+
+    MemoryInfo info;
+    WD_CHECK_EQ(space.query(base, info), kStatusSuccess);
+    WD_CHECK_EQ(info.base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(info.allocation_base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(info.region_size, std::uint64_t(0x2000));
+    WD_CHECK_EQ(info.allocation_protection, kPageReadWrite);
+    WD_CHECK_EQ(info.protection, kPageReadWrite);
+    WD_CHECK(info.state == RegionState::Commit);
+    WD_CHECK_EQ(info.type, kMemPrivate);
+
+    // The implicit allocation owns its full range and can be released as one.
+    std::uint64_t pbase = base + 0x1000;
+    std::uint64_t psize = 0x1000;
+    std::uint32_t old = 0;
+    WD_CHECK_EQ(space.protect(&pbase, &psize, kPageReadOnly, &old), kStatusSuccess);
+    WD_CHECK_EQ(old, kPageReadWrite);
+    WD_CHECK_EQ(space.region_count(), std::size_t(2));
+    std::uint64_t rbase = base;
+    std::uint64_t rsize = 0;
+    WD_CHECK_EQ(space.free(&rbase, &rsize, kMemRelease), kStatusSuccess);
+    WD_CHECK_EQ(space.region_count(), std::size_t(0));
+
+    // A second commit-only allocation chooses the next free 64 KB slot.
+    base = 0;
+    size = 0x1000;
+    WD_CHECK_EQ(space.allocate(&base, &size, kMemCommit, kPageReadOnly), kStatusSuccess);
+    WD_CHECK_EQ(base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(space.query(base, info), kStatusSuccess);
+    WD_CHECK_EQ(info.allocation_protection, kPageReadOnly);
+    WD_CHECK(info.state == RegionState::Commit);
 }
 
 WD_TEST(address_space_protect_changes_only_committed_ranges) {
@@ -380,12 +420,6 @@ WD_TEST(address_space_release_requires_allocation_base_and_reuses_address) {
     std::uint64_t rbase = kHint + 0x1000;
     std::uint64_t rsize = 0;
     WD_CHECK_EQ(space.free(&rbase, &rsize, kMemRelease), kStatusFreeVmNotAtBase);
-    rbase = kHint;
-    rsize = 0x1000;
-    WD_CHECK_EQ(space.free(&rbase, &rsize, kMemRelease), kStatusInvalidParameter);
-    rbase = kHint;
-    rsize = 0x10;
-    WD_CHECK_EQ(space.free(&rbase, &rsize, kMemRelease), kStatusInvalidParameter);
     rbase = kHint2;
     rsize = 0;
     WD_CHECK_EQ(space.free(&rbase, &rsize, kMemRelease), kStatusFreeVmNotAtBase);
@@ -446,6 +480,23 @@ WD_TEST(address_space_release_requires_allocation_base_and_reuses_address) {
     WD_CHECK_EQ(space.query(a_base, info), kStatusSuccess);
     WD_CHECK(info.state == RegionState::Free);
     WD_CHECK_EQ(info.region_size, kDefaultMaximumUserAddress - a_base);
+}
+
+WD_TEST(address_space_release_accepts_nonzero_size_passed_by_ntdll) {
+    AddressSpace space;
+    std::uint64_t base = 0;
+    std::uint64_t size = 0x1000;
+    WD_CHECK_EQ(space.allocate(&base, &size, kMemCommit, kPageReadWrite), kStatusSuccess);
+    WD_CHECK_EQ(base, std::uint64_t(0x10000));
+    // Retail ARM64 ntdll calls NtFreeVirtualMemory(MEM_RELEASE) with the
+    // original allocation size. MEM_RELEASE still frees the entire allocation.
+    WD_CHECK_EQ(space.free(&base, &size, kMemRelease), kStatusSuccess);
+    WD_CHECK_EQ(base, std::uint64_t(0x10000));
+    WD_CHECK_EQ(size, std::uint64_t(0));
+    WD_CHECK_EQ(space.region_count(), std::size_t(0));
+    MemoryInfo info;
+    WD_CHECK_EQ(space.query(0x10000, info), kStatusSuccess);
+    WD_CHECK(info.state == RegionState::Free);
 }
 
 WD_TEST(address_space_query_reports_free_ranges_and_limits) {

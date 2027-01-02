@@ -367,6 +367,71 @@ WD_TEST(section_create_validates_arguments) {
     WD_CHECK_EQ(manager.section_count(), 0u);
 }
 
+WD_TEST(section_no_change_attribute_is_recorded_without_enforcement) {
+    AddressSpace space;
+    SectionManager manager(space);
+    const std::uint32_t attributes = abi::kSecCommit | abi::kSecNoChange;
+    std::uint64_t handle = 0;
+    WD_CHECK_EQ(manager.create_pagefile_section(kPageReadWrite, kPage, attributes, &handle),
+                kStatusSuccess);
+    SectionInfo info;
+    WD_CHECK_EQ(manager.query_section(handle, info), kStatusSuccess);
+    WD_CHECK_EQ(info.allocation_attributes, attributes);
+    // The prototype records the constraint but does not reject changes yet.
+    std::uint32_t old_protection = 0;
+    std::uint64_t base = 0;
+    std::uint64_t size = kPage;
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(handle, kPageReadOnly), &view), kStatusSuccess);
+    base = view.base_address;
+    WD_CHECK_EQ(manager.protect_view(&base, &size, kPageReadWrite, &old_protection),
+                kStatusSuccess);
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.close_handle(handle), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+}
+
+WD_TEST(section_duplicate_handle_survives_source_close_and_keeps_views_alive) {
+    AddressSpace space;
+    SectionManager manager(space);
+    std::uint64_t source = 0;
+    WD_CHECK_EQ(manager.create_pagefile_section(kPageReadWrite, kPage,
+                                                abi::kSecCommit | abi::kSecNoChange, &source),
+                kStatusSuccess);
+    std::uint64_t duplicate = 0xABC;
+    WD_CHECK_EQ(manager.duplicate_handle(source, 4, nullptr), kStatusInvalidParameter);
+    WD_CHECK_EQ(manager.duplicate_handle(0xDEADBEEF, 4, &duplicate), kStatusInvalidHandle);
+    WD_CHECK_EQ(duplicate, 0xABCull);
+    WD_CHECK_EQ(manager.duplicate_handle(source, 4, &duplicate), kStatusSuccess);
+    WD_CHECK(duplicate != source && duplicate >= kSectionHandleBase);
+    SectionInfo info;
+    WD_CHECK_EQ(manager.query_section(source, info), kStatusSuccess);
+    WD_CHECK_EQ(info.handle_references, 2u);
+    WD_CHECK_EQ(manager.handle_count(), 2u);
+
+    // DUPLICATE_CLOSE_SOURCE removes the old entry but not the new one.
+    WD_CHECK_EQ(manager.close_handle(source), kStatusSuccess);
+    WD_CHECK_EQ(manager.query_section(source, info), kStatusInvalidHandle);
+    WD_CHECK_EQ(manager.query_section(duplicate, info), kStatusSuccess);
+    WD_CHECK_EQ(info.handle_references, 1u);
+    WD_CHECK_EQ(info.allocation_attributes, abi::kSecCommit | abi::kSecNoChange);
+
+    // The duplicate refers to the same backing object and remains mappable.
+    ViewInfo view;
+    WD_CHECK_EQ(manager.map_view(request_for(duplicate, kPageReadWrite), &view),
+                kStatusSuccess);
+    const std::uint8_t byte = 0x5A;
+    WD_CHECK_EQ(manager.write_view(view.base_address, 0, &byte, 1), kStatusSuccess);
+    std::uint8_t read_back = 0;
+    WD_CHECK_EQ(manager.read_view(view.base_address, 0, &read_back, 1), kStatusSuccess);
+    WD_CHECK_EQ(read_back, byte);
+    WD_CHECK_EQ(manager.close_handle(duplicate), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 1u);
+    WD_CHECK_EQ(manager.handle_count(), 0u);
+    WD_CHECK_EQ(manager.unmap_view(view.base_address), kStatusSuccess);
+    WD_CHECK_EQ(manager.section_count(), 0u);
+}
+
 WD_TEST(section_names_are_case_insensitive) {
     AddressSpace space;
     SectionManager manager(space);
@@ -978,7 +1043,7 @@ WD_TEST(section_map_validates_allocation_arguments) {
     }
 
     // AllocationType handling.
-    const std::uint32_t bad_allocation[] = {0u, abi::kMemTopDown, 0x40000000u,
+    const std::uint32_t bad_allocation[] = {abi::kMemTopDown, 0x40000000u,
                                             abi::kMemCommit | 0x40000000u};
     for (std::uint32_t allocation : bad_allocation) {
         MapViewRequest request = request_for(page_handle, kPageReadWrite);
@@ -994,7 +1059,8 @@ WD_TEST(section_map_validates_allocation_arguments) {
         request.allocation_type = allocation;
         WD_CHECK_EQ(manager.map_view(request), kStatusNotSupported);
     }
-    const std::uint32_t good_allocation[] = {abi::kMemCommit | abi::kMemTopDown,
+    const std::uint32_t good_allocation[] = {0u,
+                                             abi::kMemCommit | abi::kMemTopDown,
                                              abi::kMemCommit | abi::kMemDifferentImageBaseOk,
                                              abi::kMemCommit | abi::kMemTopDown |
                                                  abi::kMemDifferentImageBaseOk};
@@ -1908,7 +1974,7 @@ WD_TEST(section_service_kernel_registers_and_binds_sections) {
             WD_CHECK(entry->handler != nullptr);
         }
     }
-    WD_CHECK_EQ(env.kernel.syscalls().handler_count(), std::size_t(29));
+    WD_CHECK_EQ(env.kernel.syscalls().handler_count(), std::size_t(30));
 
     // guest_sp == 0: create/open/unmap work (they need no stack arguments) but
     // NtMapViewOfSection cannot read AllocationType/Win32Protect from the stack.
@@ -2136,11 +2202,18 @@ WD_TEST(section_service_map_stack_arguments) {
     WD_CHECK_EQ(map_with(addr_of(stack1), handle, base, view_size, offset, 0),
                 kStatusInvalidPageProtection);
 
-    // AllocationType 0 (no MEM_COMMIT) -> INVALID_PARAMETER.
+    // AllocationType 0 is how the real ntdll loader maps its anonymous
+    // loader bookkeeping section; it commits the view implicitly.
     stack1[0] = 0;
     stack1[1] = kPageReadWrite;
+    base = 0;
+    view_size = 0;
     WD_CHECK_EQ(map_with(addr_of(stack1), handle, base, view_size, offset, 0),
-                kStatusInvalidParameter);
+                kStatusSuccess);
+    WD_CHECK_EQ(env.services.manager().query_view(base, info), kStatusSuccess);
+    WD_CHECK_EQ(info.page_protection, kPageReadWrite);
+    WD_CHECK_EQ(info.allocation_type, 0u);
+    WD_CHECK_EQ(env.services.manager().view_count(), 3u);
 
     // MEM_TOP_DOWN is tolerated alongside MEM_COMMIT.
     stack1[0] = abi::kMemCommit | abi::kMemTopDown;
@@ -2152,7 +2225,7 @@ WD_TEST(section_service_map_stack_arguments) {
     WD_CHECK_EQ(env.services.manager().query_view(base, info), kStatusSuccess);
     WD_CHECK_EQ(info.page_protection, kPageReadWrite);
     WD_CHECK_EQ(info.allocation_type, abi::kMemCommit | abi::kMemTopDown);
-    WD_CHECK_EQ(env.services.manager().view_count(), 3u);
+    WD_CHECK_EQ(env.services.manager().view_count(), 4u);
 
     // ZeroBits: > 20 with BaseAddress 0 is rejected; 20 is accepted.
     stack1[0] = abi::kMemCommit;
@@ -2163,7 +2236,7 @@ WD_TEST(section_service_map_stack_arguments) {
                 kStatusInvalidParameter);
     WD_CHECK_EQ(map_with(addr_of(stack1), handle, base, view_size, offset, 20),
                 kStatusSuccess);
-    WD_CHECK_EQ(env.services.manager().view_count(), 4u);
+    WD_CHECK_EQ(env.services.manager().view_count(), 5u);
 
     // Unbound / guest_sp == 0: NOT_IMPLEMENTED, nothing mapped.
     base = 0;
@@ -2179,7 +2252,7 @@ WD_TEST(section_service_map_stack_arguments) {
                        {handle, kCurrentProcessHandle, addr_of(&base), 0, 0,
                         addr_of(&offset), addr_of(&view_size), abi::kViewShare}),
                 kStatusNotImplemented);
-    WD_CHECK_EQ(env.services.manager().view_count(), 4u);
+    WD_CHECK_EQ(env.services.manager().view_count(), 5u);
     WD_CHECK_EQ(base, 0ull);
     WD_CHECK_EQ(view_size, 0ull);
 }

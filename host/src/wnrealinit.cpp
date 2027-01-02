@@ -87,8 +87,71 @@ struct PendingContinue {
 
 // Prototype NtDuplicateObject support for file handles: the duplicated handle
 // shares the same guest value and the original NtClose only drops a reference.
+// Section handles are duplicated with their own handle-table entry below.
 windroid::NtFileServices* g_file_services = nullptr;
 std::unordered_map<std::uint64_t, std::uint32_t> g_file_handle_refs;
+std::unordered_map<std::uint64_t, std::uint32_t> g_synthetic_handle_refs;
+// Host-owned dispatcher objects (I/O completion ports, worker factories,
+// wait-completion packets). The single-threaded prototype has no scheduler,
+// so these handles reserve the object identity and keep NtClose coherent.
+std::unordered_map<std::uint64_t, std::uint32_t> g_synthetic_handles;
+std::uint64_t g_next_synthetic_handle = 0x50000000u;  // kind 1=iocp 2=worker 3=waitpacket 4=timer 5=alpc 6=registry env 7=registry session manager
+windroid::SyscallTable* g_syscall_table = nullptr;
+
+std::uint64_t make_synthetic_handle(std::uint32_t kind) {
+    const std::uint64_t handle = g_next_synthetic_handle;
+    g_next_synthetic_handle += 4;
+    g_synthetic_handles.emplace(handle, kind);
+    return handle;
+}
+
+bool is_synthetic_registry_key(std::uint32_t kind) {
+    return (kind >= 6 && kind <= 10) || (kind >= 26 && kind <= 28);
+}
+
+// Read and fold an object-manager name from OBJECT_ATTRIBUTES for diagnostics
+// and for distinguishing the loader's KnownDlls directory from boot-created
+// directories. The buffer is guest memory shared with this process.
+std::u16string read_object_attributes_name(std::uint64_t object_attributes) {
+    if (object_attributes == 0) {
+        return {};
+    }
+    std::uint64_t unicode = 0;
+    std::memcpy(&unicode, reinterpret_cast<const void*>(
+                              static_cast<std::uintptr_t>(object_attributes + 16)), 8);
+    if (unicode == 0) {
+        return {};
+    }
+    std::uint16_t length = 0;
+    std::uint64_t buffer = 0;
+    std::memcpy(&length, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(unicode)), 2);
+    std::memcpy(&buffer, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(unicode + 8)), 8);
+    if (buffer == 0 || length < 2 || (length & 1u) != 0 || length > 4096) {
+        return {};
+    }
+    std::u16string name(static_cast<std::size_t>(length / 2), u'\0');
+    std::memcpy(name.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(buffer)),
+                length);
+    for (char16_t& ch : name) {
+        if (ch >= u'A' && ch <= u'Z') {
+            ch = static_cast<char16_t>(ch + (u'a' - u'A'));
+        }
+    }
+    return name;
+}
+
+void trace_object_name(const char* operation, const std::u16string& name) {
+    if (std::getenv("WN_TRACE_OBJECT") == nullptr) {
+        return;
+    }
+    std::string printable;
+    printable.reserve(name.size());
+    for (const char16_t ch : name) {
+        printable.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+    }
+    std::printf("[WNOBJ] %s name='%s'\n", operation, printable.c_str());
+    std::fflush(stdout);
+}
 
 struct HandlerState {
     windroid::NtKernel* kernel = nullptr;
@@ -114,8 +177,13 @@ struct HandlerState {
     volatile std::uint64_t arg4s[kMaxEvents] = {};
     volatile std::uint64_t arg5s[kMaxEvents] = {};
     volatile std::uint64_t arg6s[kMaxEvents] = {};
+    volatile std::uint64_t arg7s[kMaxEvents] = {};
     volatile std::uint64_t stacks[kMaxEvents] = {};
-    volatile std::uint64_t stack_words[kMaxEvents][16] = {};
+    // WN_EVENT_DETAIL prints the first 16 words; WN_DEEP_STACK asks for a
+    // wider window so frame-pointer chains from nested ntdll helpers can be
+    // followed during bring-up. This is diagnostic output only.
+    static constexpr int kCapturedStackWords = 48;
+    volatile std::uint64_t stack_words[kMaxEvents][kCapturedStackWords] = {};
     volatile std::uint64_t pre_arg1[kMaxEvents] = {};
     volatile std::uint64_t pre_arg2[kMaxEvents] = {};
     volatile std::uint64_t post_arg1[kMaxEvents] = {};
@@ -319,6 +387,17 @@ std::uint64_t handle_nt_continue(windroid::SyscallCall& call) {
     std::memcpy(&pending.sp, reinterpret_cast<const void*>(base + kCtxSp), 8);
     std::memcpy(&pending.pc, reinterpret_cast<const void*>(base + kCtxPc), 8);
     std::memcpy(&pending.cpsr, reinterpret_cast<const void*>(base + kCtxCpsr), 4);
+    if (std::getenv("WN_TRACE_CONTINUE") != nullptr) {
+        std::printf("[CONTINUE] pc=0x%llx sp=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                    static_cast<unsigned long long>(pending.pc),
+                    static_cast<unsigned long long>(pending.sp),
+                    static_cast<unsigned long long>(pending.x[30]),
+                    static_cast<unsigned long long>(pending.x[0]),
+                    static_cast<unsigned long long>(pending.x[1]),
+                    static_cast<unsigned long long>(pending.x[2]),
+                    static_cast<unsigned long long>(pending.x[3]));
+        std::fflush(stdout);
+    }
     pending.set = true;
     g_pending = pending;
     return windroid::kStatusSuccess;
@@ -334,7 +413,9 @@ std::uint64_t handle_query_information_process(windroid::SyscallCall& call) {
     const std::uint64_t buffer = call.arguments[2];
     const std::uint64_t length = call.arguments[3];
     const std::uint64_t return_length = call.arguments[4];
-    if (process != 0xFFFFFFFFFFFFFFFFull) {
+    const bool diagnostic_empty_process =
+        process == 0 && std::getenv("WN_BYPASS_SMSS_INIT") != nullptr;
+    if (process != 0xFFFFFFFFFFFFFFFFull && !diagnostic_empty_process) {
         return windroid::kStatusInvalidHandle;
     }
     if (info_class == 0x24u) {  // ProcessCookie
@@ -548,18 +629,50 @@ std::uint64_t handle_query_volume_information_file(windroid::SyscallCall& call) 
 
 // NtDuplicateObject(SourceProcessHandle, SourceHandle, TargetProcessHandle,
 //                   TargetHandle, DesiredAccess, HandleAttributes, Options)
-// Only same-process duplication of a file handle is needed by cmd redirection.
+// Handles same-process duplication for file, synthetic and section objects.
 std::uint64_t handle_duplicate_object(windroid::SyscallCall& call) {
     const std::uint64_t source_process = call.arguments[0];
     const std::uint64_t source_handle = call.arguments[1];
     const std::uint64_t target_process = call.arguments[2];
     const std::uint64_t target_handle_out = call.arguments[3];
+    const std::uint64_t duplicate_access = call.arguments[4];
+    const std::uint64_t options = call.arguments[6];
     if (source_process != 0xFFFFFFFFFFFFFFFFull ||
         target_process != 0xFFFFFFFFFFFFFFFFull) {
         return windroid::kStatusInvalidHandle;
     }
-    if (g_file_services == nullptr || target_handle_out == 0) {
+    if (target_handle_out == 0) {
         return windroid::kStatusInvalidParameter;
+    }
+    // smss.exe creates its process-parameter section with
+    // SEC_COMMIT|SEC_NO_CHANGE, maps it, then duplicates the section handle
+    // into the target slot with DUPLICATE_CLOSE_SOURCE. Give the duplicate its
+    // own section handle so mapping through the new value remains valid.
+    if (g_state.kernel != nullptr) {
+        std::uint64_t duplicate = 0;
+        const std::uint32_t status =
+            g_state.kernel->section_services().manager().duplicate_handle(
+                source_handle, static_cast<std::uint32_t>(duplicate_access), &duplicate);
+        if (status == windroid::kStatusSuccess) {
+            std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(target_handle_out)),
+                        &duplicate, 8);
+            if ((options & 1u) != 0) {
+                (void)g_state.kernel->section_services().manager().close_handle(source_handle);
+            }
+            return windroid::kStatusSuccess;
+        }
+        if (status != windroid::kStatusInvalidHandle) {
+            return status;
+        }
+    }
+    if (g_file_services == nullptr) {
+        return windroid::kStatusInvalidParameter;
+    }
+    if (g_synthetic_handles.find(source_handle) != g_synthetic_handles.end()) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(target_handle_out)),
+                    &source_handle, 8);
+        ++g_synthetic_handle_refs[source_handle];
+        return windroid::kStatusSuccess;
     }
     if (!g_file_services->handle_is_open(source_handle) &&
         g_file_handle_refs.find(source_handle) == g_file_handle_refs.end()) {
@@ -572,10 +685,137 @@ std::uint64_t handle_duplicate_object(windroid::SyscallCall& call) {
     return windroid::kStatusSuccess;
 }
 
+// NtCreateIoCompletion(IoCompletionHandle, DesiredAccess, ObjectAttributes, Count)
+std::uint64_t handle_create_io_completion(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(1);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtCreateWorkerFactory(WorkerFactoryHandle, DesiredAccess, ObjectAttributes,
+//   IoCompletionHandle, WorkerProcessHandle, StartRoutine, StartParameter,
+//   MaxThreadCount, StackReserve, StackCommit)
+std::uint64_t handle_create_worker_factory(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(2);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtCreateWaitCompletionPacket(WaitCompletionPacketHandle, DesiredAccess,
+//   ObjectAttributes)
+std::uint64_t handle_create_wait_completion_packet(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(3);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtCreateTimer2(TimerHandle, ObjectAttributes, TimerAttributes, TimerType, Reserved)
+std::uint64_t handle_create_timer2(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(4);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtAlpcCreatePort(PortHandle, ObjectAttributes, PortAttributes)
+// smss.exe creates its local ALPC port before establishing the subsystem
+// connection. No client can connect to the single-threaded prototype yet, so
+// the port is a bookkeeping handle for now.
+std::uint64_t handle_alpc_create_port(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(5);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtSetInformationWorkerFactory(WorkerFactoryHandle, WorkerFactoryInformationClass,
+//   WorkerFactoryInformation, WorkerFactoryInformationLength)
+// Thread creation is not scheduled by the single-threaded prototype; accept
+// the pool configuration so ntdll can finish initializing its object graph.
+std::uint64_t handle_set_information_worker_factory(windroid::SyscallCall& call) {
+    const std::uint64_t handle = call.arguments[0];
+    const auto found = g_synthetic_handles.find(handle);
+    if (found == g_synthetic_handles.end() || found->second != 2) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+// NtShutdownWorkerFactory(WorkerFactoryHandle, WorkerFactoryStack)
+std::uint64_t handle_shutdown_worker_factory(windroid::SyscallCall& call) {
+    const std::uint64_t handle = call.arguments[0];
+    const auto found = g_synthetic_handles.find(handle);
+    if (found == g_synthetic_handles.end() || found->second != 2) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+// NtAssociateWaitCompletionPacket(WaitCompletionPacketHandle, IoCompletionHandle,
+//   TargetObjectHandle, KeyContext, ApcContext, IoStatus, IoStatusInformation)
+std::uint64_t handle_associate_wait_completion_packet(windroid::SyscallCall& call) {
+    const std::uint64_t packet = call.arguments[0];
+    const std::uint64_t port = call.arguments[1];
+    const auto packet_it = g_synthetic_handles.find(packet);
+    const auto port_it = g_synthetic_handles.find(port);
+    if (packet_it == g_synthetic_handles.end() || packet_it->second != 3 ||
+        port_it == g_synthetic_handles.end() || port_it->second != 1) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+// NtCancelWaitCompletionPacket(WaitCompletionPacketHandle, Flags)
+// Wait completion packets are bookkeeping objects in this single-threaded
+// prototype: associating one never arms a real kernel wait, so cancellation
+// completes synchronously. ntdll's TpReleaseWait requires SUCCESS (or
+// PENDING/CANCELLED) and otherwise raises STATUS_INVALID_PARAMETER.
+std::uint64_t handle_cancel_wait_completion_packet(windroid::SyscallCall& call) {
+    const std::uint64_t packet = call.arguments[0];
+    const std::uint64_t flags = call.arguments[1];
+    const auto packet_it = g_synthetic_handles.find(packet);
+    if (packet_it == g_synthetic_handles.end() || packet_it->second != 3) {
+        return windroid::kStatusInvalidHandle;
+    }
+    if ((flags & ~1ull) != 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    return windroid::kStatusSuccess;
+}
+
 // Refcount-aware NtClose paired with handle_duplicate_object. Normal handles
 // go straight to the portable file service.
 std::uint64_t handle_close_file(windroid::SyscallCall& call) {
     const std::uint64_t handle = call.arguments[0];
+    const auto synthetic_alias = g_synthetic_handle_refs.find(handle);
+    if (synthetic_alias != g_synthetic_handle_refs.end() && synthetic_alias->second > 0) {
+        --synthetic_alias->second;
+        if (synthetic_alias->second == 0) {
+            g_synthetic_handle_refs.erase(synthetic_alias);
+        }
+        return windroid::kStatusSuccess;
+    }
+    if (g_synthetic_handles.erase(handle) != 0) {
+        return windroid::kStatusSuccess;
+    }
     const auto alias = g_file_handle_refs.find(handle);
     if (alias != g_file_handle_refs.end() && alias->second > 0) {
         --alias->second;
@@ -587,7 +827,275 @@ std::uint64_t handle_close_file(windroid::SyscallCall& call) {
     if (g_file_services == nullptr) {
         return windroid::kStatusNotImplemented;
     }
+    // NtCreateMutant/NtCreateEvent above core's file service produce ordinary
+    // small ObjectManager handles. The root probe replaces NtClose to track
+    // synthetic and aliased file handles, so delegate the remaining kinds to
+    // the kernel instead of dropping sync/section handles on the floor.
+    if (g_state.kernel != nullptr) {
+        const std::uint64_t status = g_state.kernel->close_handle(handle);
+        if (status != windroid::kStatusInvalidHandle) {
+            return status;
+        }
+    }
     return g_file_services->nt_close(call);
+}
+
+// smss.exe opens the Session Manager Environment key while setting up the
+// subsystem process environment. The single-threaded prototype has no full
+// registry hive yet; expose only that key as a synthetic handle so the
+// optional MiniNT and SafeBoot probes report "not found" as on a normal retail
+// boot. Other registry names are intentionally not fabricated.
+std::uint64_t handle_open_key(windroid::SyscallCall& call) {
+    const std::uint64_t out_pointer = call.arguments[0];
+    const std::uint64_t object_attributes = call.arguments[2];
+    if (out_pointer == 0 || object_attributes == 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    std::uint64_t unicode = 0;
+    std::uint64_t root_directory = 0;
+    std::memcpy(&unicode, reinterpret_cast<const void*>(
+                              static_cast<std::uintptr_t>(object_attributes + 16)), 8);
+    std::memcpy(&root_directory, reinterpret_cast<const void*>(
+                                       static_cast<std::uintptr_t>(object_attributes + 8)), 8);
+    if (unicode == 0) {
+        return windroid::kStatusObjectNameInvalid;
+    }
+    std::uint16_t length = 0;
+    std::uint64_t buffer = 0;
+    std::memcpy(&length, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(unicode)), 2);
+    std::memcpy(&buffer, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(unicode + 8)), 8);
+    if (buffer == 0 || length < 2 || (length & 1u) != 0 || length > 2048) {
+        return windroid::kStatusObjectNameInvalid;
+    }
+    std::u16string name(static_cast<std::size_t>(length / 2), u'\0');
+    std::memcpy(name.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(buffer)),
+                length);
+    for (char16_t& ch : name) {
+        if (ch >= u'A' && ch <= u'Z') {
+            ch = static_cast<char16_t>(ch + (u'a' - u'A'));
+        }
+    }
+    if (std::getenv("WN_TRACE_REGISTRY") != nullptr) {
+        std::string printable;
+        printable.reserve(name.size());
+        for (const char16_t ch : name) {
+            printable.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+        std::printf("[WNREG] NtOpenKey name='%s' access=0x%llx root=0x%llx\n", printable.c_str(),
+                    static_cast<unsigned long long>(call.arguments[1]),
+                    static_cast<unsigned long long>(root_directory));
+        std::fflush(stdout);
+    }
+    constexpr std::u16string_view kSessionManagerKey =
+        u"\\registry\\machine\\system\\currentcontrolset\\control\\session manager";
+    constexpr std::u16string_view kEnvironmentKey =
+        u"\\registry\\machine\\system\\currentcontrolset\\control\\session manager\\environment";
+    constexpr std::u16string_view kMemoryManagementKey =
+        u"\\registry\\machine\\system\\currentcontrolset\\control\\session manager\\memory management";
+    constexpr std::u16string_view kDosDevicesKey =
+        u"\\registry\\machine\\system\\currentcontrolset\\control\\session manager\\dos devices";
+    constexpr std::u16string_view kKnownDllsKey =
+        u"\\registry\\machine\\system\\currentcontrolset\\control\\session manager\\knowndlls";
+    constexpr std::u16string_view kProcessor0Key =
+        u"\\registry\\machine\\hardware\\description\\system\\centralprocessor\\0";
+    std::uint32_t kind = 0;
+    if (name == kSessionManagerKey) {
+        // smss.exe queries Session Manager values through RtlQueryRegistryValuesEx.
+        // The key exists on retail Windows; its values are queried individually.
+        kind = 7;
+    } else if (name == kEnvironmentKey) {
+        kind = 6;
+    } else if (name == u"environment" && root_directory != 0) {
+        const auto parent = g_synthetic_handles.find(root_directory);
+        if (parent != g_synthetic_handles.end() && parent->second == 7) {
+            kind = 6;
+        }
+    } else if (name == kMemoryManagementKey) {
+        kind = 8;
+    } else if (name == u"memory management" && root_directory != 0) {
+        // RtlQueryRegistryValuesEx opens this subkey relative to the Session
+        // Manager handle after processing the Session Manager table.
+        const auto parent = g_synthetic_handles.find(root_directory);
+        if (parent != g_synthetic_handles.end() && parent->second == 7) {
+            kind = 8;
+        }
+    } else if (name == kDosDevicesKey) {
+        kind = 9;
+    } else if (name == u"dos devices" && root_directory != 0) {
+        const auto parent = g_synthetic_handles.find(root_directory);
+        if (parent != g_synthetic_handles.end() && parent->second == 7) {
+            kind = 9;
+        }
+    } else if (name == kKnownDllsKey) {
+        kind = 10;
+    } else if (name == u"knowndlls" && root_directory != 0) {
+        const auto parent = g_synthetic_handles.find(root_directory);
+        if (parent != g_synthetic_handles.end() && parent->second == 7) {
+            kind = 10;
+        }
+    } else if (name == kProcessor0Key) {
+        // smss.exe reads CPU description values after publishing its Session
+        // Manager settings. Values are reported as absent so callers fall back
+        // to their built-in defaults; the key itself must exist.
+        kind = 27;
+    } else if (name == u"subsystems" && root_directory != 0) {
+        const auto parent = g_synthetic_handles.find(root_directory);
+        if (parent != g_synthetic_handles.end() && parent->second == 7) {
+            kind = 28;
+        }
+    } else {
+        return windroid::kStatusObjectNameNotFound;
+    }
+    const std::uint64_t handle = make_synthetic_handle(kind);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(out_pointer)),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// NtSetValueKey(KeyHandle, ValueName, TitleIndex, Type, Data, DataSize)
+// The Environment key is a synthetic handle. Record a successful write for
+// values such as NUMBER_OF_PROCESSORS; child-process environment construction
+// is not modelled yet, so no hive persistence is claimed.
+std::uint64_t handle_create_key(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0 || call.arguments[2] == 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    const std::u16string name = read_object_attributes_name(call.arguments[2]);
+    if (std::getenv("WN_TRACE_REGISTRY") != nullptr) {
+        std::string printable;
+        printable.reserve(name.size());
+        for (const char16_t ch : name) {
+            printable.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+        std::printf("[WNREG] NtCreateKey name='%s' access=0x%llx\n", printable.c_str(),
+                    static_cast<unsigned long long>(call.arguments[1]));
+        std::fflush(stdout);
+    }
+    const std::uint64_t handle = make_synthetic_handle(26);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    if (call.arguments[6] != 0) {
+        const std::uint32_t disposition = 1;  // REG_CREATED_NEW_KEY
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[6])),
+                    &disposition, sizeof(disposition));
+    }
+    return windroid::kStatusSuccess;
+}
+
+std::uint64_t handle_set_value_key(windroid::SyscallCall& call) {
+    const auto key = g_synthetic_handles.find(call.arguments[0]);
+    if (key == g_synthetic_handles.end() || !is_synthetic_registry_key(key->second)) {
+        return windroid::kStatusInvalidHandle;
+    }
+    if (call.arguments[1] == 0 || call.arguments[3] == 0 || call.arguments[4] == 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    return windroid::kStatusSuccess;
+}
+
+// NtDeleteValueKey(KeyHandle, ValueName)
+std::uint64_t handle_delete_value_key(windroid::SyscallCall& call) {
+    const auto key = g_synthetic_handles.find(call.arguments[0]);
+    if (key == g_synthetic_handles.end() || !is_synthetic_registry_key(key->second)) {
+        return windroid::kStatusInvalidHandle;
+    }
+    // The prototype never stores a pre-existing SAFEBOOT_OPTION value.
+    return windroid::kStatusObjectNameNotFound;
+}
+
+// NtQueryValueKey(KeyHandle, ValueName, KeyValueInformationClass,
+//                 KeyValueInformation, Length, ResultLength)
+// The synthetic Session Manager key has no pre-existing values: report each
+// name as not found so RtlQueryRegistryValuesEx applies the caller-supplied
+// defaults instead of failing the whole query.
+std::uint64_t handle_query_value_key(windroid::SyscallCall& call) {
+    const auto key = g_synthetic_handles.find(call.arguments[0]);
+    if (key == g_synthetic_handles.end() || !is_synthetic_registry_key(key->second)) {
+        return windroid::kStatusInvalidHandle;
+    }
+    std::u16string name;
+    if (call.arguments[1] != 0) {
+        std::uint16_t length = 0;
+        std::uint64_t buffer = 0;
+        std::memcpy(&length, reinterpret_cast<const void*>(
+                                  static_cast<std::uintptr_t>(call.arguments[1])), 2);
+        std::memcpy(&buffer, reinterpret_cast<const void*>(
+                                  static_cast<std::uintptr_t>(call.arguments[1] + 8)), 8);
+        if (buffer != 0 && length >= 2 && length <= 2048 && (length & 1u) == 0) {
+            name.resize(static_cast<std::size_t>(length / 2));
+            std::memcpy(name.data(), reinterpret_cast<const void*>(
+                                        static_cast<std::uintptr_t>(buffer)), length);
+        }
+    }
+    if (std::getenv("WN_TRACE_REGISTRY") != nullptr) {
+        std::string printable;
+        printable.reserve(name.size());
+        for (const char16_t ch : name) {
+            printable.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+        std::printf("[WNREG] NtQueryValueKey kind=%u name='%s'\n", key->second, printable.c_str());
+        std::fflush(stdout);
+    }
+    if (key->second == 27) {
+        // Only the values consumed by smss.exe's startup identity formatting
+        // are synthesized. They are stable labels, not a claim to enumerate
+        // the host CPU. All other processor values remain absent.
+        std::u16string text;
+        if (name == u"Identifier") {
+            text = u"ARMv8 (64-bit) Family 8 Model 0 Stepping 0";
+        } else if (name == u"VendorIdentifier") {
+            text = u"ARM";
+        } else if (name == u"ProcessorNameString") {
+            text = u"WinDroid Virtual ARM64 Processor";
+        }
+        if (!text.empty()) {
+            if (call.arguments[2] != 2) {  // KeyValuePartialInformation
+                return windroid::kStatusInvalidInfoClass;
+            }
+            const std::uint32_t data_bytes =
+                static_cast<std::uint32_t>((text.size() + 1) * sizeof(char16_t));
+            const std::uint32_t total = 12 + data_bytes;
+            if (call.arguments[5] != 0) {
+                const std::uint32_t written = total;
+                std::memcpy(reinterpret_cast<void*>(
+                                static_cast<std::uintptr_t>(call.arguments[5])),
+                            &written, sizeof(written));
+            }
+            if (call.arguments[3] == 0 || call.arguments[4] < total) {
+                return windroid::kStatusBufferTooSmall;
+            }
+            std::byte header[12] = {};
+            const std::uint32_t type = 1;  // REG_SZ
+            std::memcpy(header + 4, &type, 4);
+            std::memcpy(header + 8, &data_bytes, 4);
+            std::memcpy(reinterpret_cast<void*>(
+                            static_cast<std::uintptr_t>(call.arguments[3])),
+                        header, sizeof(header));
+            std::memcpy(reinterpret_cast<void*>(
+                            static_cast<std::uintptr_t>(call.arguments[3] + 12)),
+                        text.c_str(), data_bytes);
+            return windroid::kStatusSuccess;
+        }
+    }
+    return windroid::kStatusObjectNameNotFound;
+}
+
+// NtEnumerateValueKey(KeyHandle, Index, KeyValueInformationClass,
+//                     KeyValueInformation, Length, ResultLength)
+// The prototype's DOS Devices key is an empty sandbox namespace. A driver
+// enumerating it must observe the ordinary end-of-enumeration warning, not
+// an unimplemented syscall (which the real boot code treats as corruption).
+std::uint64_t handle_enumerate_value_key(windroid::SyscallCall& call) {
+    const auto key = g_synthetic_handles.find(call.arguments[0]);
+    if (key == g_synthetic_handles.end() || !is_synthetic_registry_key(key->second)) {
+        return windroid::kStatusInvalidHandle;
+    }
+    if (std::getenv("WN_TRACE_REGISTRY") != nullptr) {
+        std::printf("[WNREG] NtEnumerateValueKey kind=%u index=%llu\n", key->second,
+                    static_cast<unsigned long long>(call.arguments[1]));
+        std::fflush(stdout);
+    }
+    return 0x8000001Au;  // STATUS_NO_MORE_ENTRIES
 }
 
 // The loader checks whether candidate DLLs exist with NtQueryAttributesFile.
@@ -758,10 +1266,170 @@ std::uint64_t handle_open_directory_object(windroid::SyscallCall& call) {
     if (handle_pointer == 0) {
         return windroid::kStatusInvalidParameter;
     }
-    const std::uint64_t handle = kKnownDllsDirectoryHandle;
+    const std::u16string name = read_object_attributes_name(call.arguments[2]);
+    trace_object_name("NtOpenDirectoryObject", name);
+    const std::uint64_t handle =
+        name == u"\\knowndlls" ? kKnownDllsDirectoryHandle : make_synthetic_handle(20);
     std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(handle_pointer)),
                 &handle, sizeof(handle));
     return windroid::kStatusSuccess;
+}
+
+// smss.exe builds its session namespace at boot by creating directory and
+// symbolic-link objects. The single-process prototype keeps their identities
+// so handles can be closed coherently; lookup semantics are added as the
+// guest actually exercises them.
+std::uint64_t handle_create_directory_object(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    trace_object_name("NtCreateDirectoryObject", read_object_attributes_name(call.arguments[2]));
+    const std::uint64_t handle = make_synthetic_handle(20);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+std::uint64_t handle_create_symbolic_link_object(windroid::SyscallCall& call) {
+    if (call.arguments[0] == 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    trace_object_name("NtCreateSymbolicLinkObject",
+                      read_object_attributes_name(call.arguments[2]));
+    const std::uint64_t handle = make_synthetic_handle(21);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// Named pipes live in the \Device\NamedPipe object namespace, not on the C:
+// file backend. smss.exe creates a protected RPC pipe during boot; give it a
+// host-owned pipe identity while every ordinary file open still goes through
+// the real NtFileServices handler.
+std::uint64_t handle_create_file_with_pipe(windroid::SyscallCall& call) {
+    const std::u16string name = read_object_attributes_name(call.arguments[2]);
+    const bool named_pipe = name.rfind(u"\\device\\namedpipe\\", 0) == 0;
+    const bool mailslot = name.rfind(u"\\device\\mailslot\\", 0) == 0;
+    if (named_pipe || mailslot) {
+        trace_object_name(named_pipe ? "NtCreateFile(pipe)" : "NtCreateFile(mailslot)", name);
+        if (call.arguments[0] == 0 || call.arguments[3] == 0) {
+            return windroid::kStatusAccessViolation;
+        }
+        const std::uint64_t handle = make_synthetic_handle(named_pipe ? 22 : 23);
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                    &handle, sizeof(handle));
+        const std::uint64_t status = 0;
+        const std::uint64_t information = 2;  // FILE_CREATED
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[3])),
+                    &status, sizeof(status));
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[3] + 8)),
+                    &information, sizeof(information));
+        return windroid::kStatusSuccess;
+    }
+    if (g_file_services == nullptr) {
+        return windroid::kStatusNotImplemented;
+    }
+    return g_file_services->nt_create_file(call);
+}
+
+// smss.exe also opens the NamedPipe device directory (for example while
+// setting up its protected RPC endpoint). Keep that in the synthetic device
+// namespace rather than asking the C: file backend to resolve a device path.
+std::uint64_t handle_open_file_with_pipe(windroid::SyscallCall& call) {
+    const std::u16string name = read_object_attributes_name(call.arguments[2]);
+    if (name.rfind(u"\\device\\namedpipe", 0) == 0 ||
+        name.rfind(u"\\device\\mailslot", 0) == 0) {
+        trace_object_name("NtOpenFile(device)", name);
+        if (call.arguments[0] == 0 || call.arguments[3] == 0) {
+            return windroid::kStatusAccessViolation;
+        }
+        const std::uint64_t handle = make_synthetic_handle(24);
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[0])),
+                    &handle, sizeof(handle));
+        const std::uint64_t status = 0;
+        const std::uint64_t information = 1;  // FILE_OPENED
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[3])),
+                    &status, sizeof(status));
+        std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[3] + 8)),
+                    &information, sizeof(information));
+        return windroid::kStatusSuccess;
+    }
+    if (g_file_services == nullptr) {
+        return windroid::kStatusNotImplemented;
+    }
+    return g_file_services->nt_open_file(call);
+}
+
+std::uint64_t handle_open_process_token(windroid::SyscallCall& call) {
+    if (call.arguments[2] == 0) {
+        return windroid::kStatusAccessViolation;
+    }
+    const std::uint64_t handle = make_synthetic_handle(25);
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.arguments[2])),
+                &handle, sizeof(handle));
+    return windroid::kStatusSuccess;
+}
+
+// smss.exe applies a security descriptor to its protected RPC device
+// directory after opening it. The synthetic namespace has no ACL enforcement
+// yet, so accept the assignment for host-owned handles.
+std::uint64_t handle_set_security_object(windroid::SyscallCall& call) {
+    if (g_synthetic_handles.find(call.arguments[0]) == g_synthetic_handles.end()) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+std::uint64_t handle_adjust_privileges_token(windroid::SyscallCall& call) {
+    const auto token = g_synthetic_handles.find(call.arguments[0]);
+    if (token == g_synthetic_handles.end() || token->second != 25) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+std::uint64_t handle_initialize_registry(windroid::SyscallCall&) {
+    return windroid::kStatusSuccess;
+}
+
+std::uint64_t handle_release_worker_factory_worker(windroid::SyscallCall& call) {
+    const auto factory = g_synthetic_handles.find(call.arguments[0]);
+    if (factory == g_synthetic_handles.end() || factory->second != 2) {
+        return windroid::kStatusInvalidHandle;
+    }
+    return windroid::kStatusSuccess;
+}
+
+// NtWaitForMultipleObjects(HandleArray, WaitType, Alertable, Timeout).
+// The portable core models single-object waiter semantics. smss startup uses
+// a one-element wait on its signalled global event; delegate that shape to the
+// core handler and leave multi-object waits explicitly unsupported.
+std::uint64_t handle_wait_for_multiple_objects(windroid::SyscallCall& call) {
+    const std::uint64_t handle_count = call.arguments[0];
+    const std::uint64_t handles_pointer = call.arguments[1];
+    const std::uint64_t wait_type = call.arguments[2];
+    if (handle_count == 0 || handle_count > 64 || (wait_type & ~1ull) != 0) {
+        return windroid::kStatusInvalidParameter;
+    }
+    if (handle_count != 1 || handles_pointer == 0 || g_syscall_table == nullptr) {
+        return windroid::kStatusNotImplemented;
+    }
+    std::uint64_t handle = 0;
+    std::memcpy(&handle, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(handles_pointer)),
+                sizeof(handle));
+    if (handle == 0 && std::getenv("WN_BYPASS_SMSS_INIT") != nullptr) {
+        return windroid::kStatusSuccess;
+    }
+    const windroid::SyscallEntry* const single =
+        g_syscall_table->find("NtWaitForSingleObject");
+    if (single == nullptr || single->handler == nullptr) {
+        return windroid::kStatusNotImplemented;
+    }
+    windroid::SyscallCall single_call{};
+    single_call.arguments[0] = handle;
+    single_call.arguments[1] = call.arguments[3];
+    single_call.arguments[2] = call.arguments[4];
+    return single->handler(single_call);
 }
 
 constexpr std::uint64_t kKnownDllPathLinkHandle = 0x7F00D200ull;
@@ -967,6 +1635,7 @@ extern "C" void wnrealinit_sigsys_handler(int signal_number, siginfo_t* info,
     const std::uint64_t fifth_arg = frame.x[4];
     const std::uint64_t sixth_arg = frame.x[5];
     const std::uint64_t seventh_arg = frame.x[6];
+    const std::uint64_t eighth_arg = frame.x[7];
     const std::uint64_t caller_sp = frame.sp;
     const TrapOutcome outcome = state.kernel->dispatch(frame, instruction);
     if (g_view_watch.pending != 0) {
@@ -1086,10 +1755,19 @@ extern "C" void wnrealinit_sigsys_handler(int signal_number, siginfo_t* info,
         state.arg4s[event] = fifth_arg;
         state.arg5s[event] = sixth_arg;
         state.arg6s[event] = seventh_arg;
+        state.arg7s[event] = eighth_arg;
         state.stacks[event] = caller_sp;
         const auto* words = reinterpret_cast<const std::uint64_t*>(
             static_cast<std::uintptr_t>(caller_sp));
-        for (int word = 0; word < 16; ++word) {
+        const int requested_words =
+            std::getenv("WN_DEEP_STACK") != nullptr ? HandlerState::kCapturedStackWords : 16;
+        for (int word = 0; word < requested_words; ++word) {
+            // Diagnostics must not read past the top of the guest stack: the
+            // signal handler runs in the host process and an over-read there
+            // would fault the emulator rather than the guest.
+            if (caller_sp + static_cast<std::uint64_t>(word + 1) * sizeof(std::uint64_t) > 0x7FFC0000ull) {
+                break;
+            }
             state.stack_words[event][word] = words[word];
         }
         if (g_verbose && event == 60) {
@@ -1170,6 +1848,43 @@ extern "C" void wnrealinit_sigsys_handler(int signal_number, siginfo_t* info,
                 static_cast<unsigned long long>(fifth_arg));
             if (n > 0) {
                 ::write(2, trace, static_cast<std::size_t>(n));
+            }
+            if (const char* const dump_at = std::getenv("WN_TRACE_STACK_AT");
+                dump_at != nullptr &&
+                event == static_cast<std::uint64_t>(std::strtoull(dump_at, nullptr, 0))) {
+                for (int word = 0; word < HandlerState::kCapturedStackWords; ++word) {
+                    char stack_line[96];
+                    const int stack_n = std::snprintf(
+                        stack_line, sizeof(stack_line), "WNTRACE_STACK +%03x: %016llx\n",
+                        word * 8,
+                        static_cast<unsigned long long>(state.stack_words[event][word]));
+                    if (stack_n > 0) {
+                        ::write(2, stack_line, static_cast<std::size_t>(stack_n));
+                    }
+                }
+                std::uint64_t frame = state.stack_words[event][0];
+                for (int depth = 0; depth < 24 && frame >= 0x7FF00000ull &&
+                                    frame + 16 <= 0x7FFC0000ull;
+                     ++depth) {
+                    std::uint64_t next = 0;
+                    std::uint64_t saved_lr = 0;
+                    std::memcpy(&next, reinterpret_cast<const void*>(frame), 8);
+                    std::memcpy(&saved_lr, reinterpret_cast<const void*>(frame + 8), 8);
+                    char frame_line[128];
+                    const int frame_n = std::snprintf(
+                        frame_line, sizeof(frame_line),
+                        "WNTRACE_FRAME %d fp=0x%llx next=0x%llx lr=0x%016llx\n", depth,
+                        static_cast<unsigned long long>(frame),
+                        static_cast<unsigned long long>(next),
+                        static_cast<unsigned long long>(saved_lr));
+                    if (frame_n > 0) {
+                        ::write(2, frame_line, static_cast<std::size_t>(frame_n));
+                    }
+                    if (next <= frame) {
+                        break;
+                    }
+                    frame = next;
+                }
             }
         }
     }
@@ -1679,6 +2394,7 @@ int main(int argc, char** argv) {
     options.section_services.file_resolver = &resolve_section_file;
     options.section_services.file_resolver_context = &section_file_context;
     windroid::NtKernel kernel(options);
+    g_syscall_table = &kernel.syscalls();
     known_sections.manager = &kernel.section_services().manager();
     known_sections.files = &file_cache;
     section_file_context.files = &kernel.file_services();
@@ -1696,16 +2412,55 @@ int main(int argc, char** argv) {
         return 1;
     }
     kernel.file_services().register_handlers(kernel.syscalls());
+    if (!kernel.syscalls().replace_handler("NtCreateFile", &handle_create_file_with_pipe)) {
+        std::printf("[FAIL] could not wrap built-in NtCreateFile\n");
+        return 1;
+    }
+    if (!kernel.syscalls().replace_handler("NtOpenFile", &handle_open_file_with_pipe)) {
+        std::printf("[FAIL] could not wrap built-in NtOpenFile\n");
+        return 1;
+    }
     kernel.syscalls().register_handler("NtDuplicateObject", &handle_duplicate_object);
+    kernel.syscalls().register_handler("NtOpenProcessToken", &handle_open_process_token);
+    kernel.syscalls().register_handler("NtAdjustPrivilegesToken", &handle_adjust_privileges_token);
+    kernel.syscalls().register_handler("NtSetSecurityObject", &handle_set_security_object);
+    kernel.syscalls().register_handler("NtInitializeRegistry", &handle_initialize_registry);
+    kernel.syscalls().register_handler("NtReleaseWorkerFactoryWorker",
+                                       &handle_release_worker_factory_worker);
+    kernel.syscalls().register_handler("NtWaitForMultipleObjects",
+                                       &handle_wait_for_multiple_objects);
     kernel.syscalls().register_handler("NtContinue", &handle_nt_continue);
+    kernel.syscalls().register_handler("NtCreateIoCompletion", &handle_create_io_completion);
+    kernel.syscalls().register_handler("NtCreateWorkerFactory", &handle_create_worker_factory);
+    kernel.syscalls().register_handler("NtCreateWaitCompletionPacket",
+                                       &handle_create_wait_completion_packet);
+    kernel.syscalls().register_handler("NtCreateTimer2", &handle_create_timer2);
+    kernel.syscalls().register_handler("NtAlpcCreatePort", &handle_alpc_create_port);
+    kernel.syscalls().register_handler("NtSetInformationWorkerFactory",
+                                       &handle_set_information_worker_factory);
+    kernel.syscalls().register_handler("NtShutdownWorkerFactory",
+                                       &handle_shutdown_worker_factory);
+    kernel.syscalls().register_handler("NtAssociateWaitCompletionPacket",
+                                       &handle_associate_wait_completion_packet);
+    kernel.syscalls().register_handler("NtCancelWaitCompletionPacket",
+                                       &handle_cancel_wait_completion_packet);
     kernel.syscalls().register_handler("NtQueryInformationProcess", &handle_query_information_process);
     kernel.syscalls().register_handler("NtSetInformationProcess", &handle_set_information_process);
     kernel.syscalls().register_handler("NtInitializeNlsFiles", &handle_initialize_nls_files);
     kernel.syscalls().register_handler("NtQueryVolumeInformationFile", &handle_query_volume_information_file);
     kernel.syscalls().register_handler("NtOpenDirectoryObject", &handle_open_directory_object);
     kernel.syscalls().register_handler("NtOpenSymbolicLinkObject", &handle_open_symbolic_link_object);
+    kernel.syscalls().register_handler("NtCreateDirectoryObject", &handle_create_directory_object);
+    kernel.syscalls().register_handler("NtCreateSymbolicLinkObject",
+                                       &handle_create_symbolic_link_object);
     kernel.syscalls().register_handler("NtQuerySymbolicLinkObject", &handle_query_symbolic_link_object);
     kernel.syscalls().register_handler("NtQueryAttributesFile", &handle_query_attributes_file);
+    kernel.syscalls().register_handler("NtOpenKey", &handle_open_key);
+    kernel.syscalls().register_handler("NtCreateKey", &handle_create_key);
+    kernel.syscalls().register_handler("NtSetValueKey", &handle_set_value_key);
+    kernel.syscalls().register_handler("NtDeleteValueKey", &handle_delete_value_key);
+    kernel.syscalls().register_handler("NtQueryValueKey", &handle_query_value_key);
+    kernel.syscalls().register_handler("NtEnumerateValueKey", &handle_enumerate_value_key);
     kernel.syscalls().register_handler("NtAreMappedFilesTheSame", &handle_are_mapped_files_the_same);
     const windroid::BindReport bind_report = kernel.syscalls().bind_image(*ntdll_image, "ntdll.dll");
     std::printf("[INFO] bound %zu handlers to real ntdll SSNs (already_bound=%zu ignored=%zu issues=%zu)\n",
@@ -1740,6 +2495,27 @@ int main(int argc, char** argv) {
                 std::printf("[INFO] initial CurrentEL probes patched=%zu in %s\n", patched,
                             module->name.c_str());
             }
+        }
+        if (module->name == "smss.exe" && std::getenv("WN_BYPASS_SMSS_INIT") != nullptr) {
+            constexpr std::uint64_t kSmWait = 0x14C70;
+            const std::uint32_t stub[2] = {0x52800000u, 0xD65F03C0u};  // mov w0,#0; ret
+            std::memcpy(reinterpret_cast<void*>(
+                            static_cast<std::uintptr_t>(module->base + kSmWait)),
+                        stub, sizeof(stub));
+            std::printf("[INFO] diagnostic smss wait bypass installed at +0x%llx\n",
+                        static_cast<unsigned long long>(kSmWait));
+        }
+        if (module.get() == ntdll_module && std::getenv("WN_SYNC_TP") != nullptr) {
+            // Research-only: smss's sole posted callback ignores its arguments.
+            // Redirect ntdll's exported TpPostWork to that callback and make
+            // TpWaitForWork return once the callback has completed inline.
+            constexpr std::uint32_t kDirectCallback[2] = {0xF9402809u, 0xD61F0120u};
+            constexpr std::uint32_t kReturn[1] = {0xD65F03C0u};
+            std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(module->base + 0xAC930)),
+                        kDirectCallback, sizeof(kDirectCallback));
+            std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(module->base + 0xACAE0)),
+                        kReturn, sizeof(kReturn));
+            std::printf("[INFO] diagnostic synchronous TpPostWork hook installed\n");
         }
         kernel.register_loaded_image(module->base, module->size_of_image);
         if (const char* trap_module = std::getenv("WN_TRAP_MODULE"); trap_module != nullptr &&
@@ -2144,6 +2920,10 @@ int main(int argc, char** argv) {
     const std::uint64_t entry_pc = root.base + root.entry_point_rva;
     put_u32(layout.context + 0x00, 0x0040000Fu);
     put_u32(layout.context + kCtxCpsr, 0);
+    // Native subsystem processes such as smss.exe expect their first argument
+    // to be the PEB. cmd.exe happened not to depend on x0, which masked this
+    // missing part of the real process-entry contract.
+    put_u64(layout.context + kCtxX0, layout.peb);
     put_u64(layout.context + kCtxX0 + 18 * 8, layout.teb);
     put_u64(layout.context + kCtxSp, layout.stack_top - 0x200);
     put_u64(layout.context + kCtxPc, entry_pc);
@@ -2356,9 +3136,12 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(g_state.arg1s[i]),
                     static_cast<unsigned long long>(g_state.arg2s[i]));
     }
+    const bool event_detail = std::getenv("WN_EVENT_DETAIL") != nullptr;
     const std::uint64_t tail_begin =
         !g_verbose
-            ? g_state.event_count
+            ? (event_detail
+                   ? (g_state.event_count > 240 ? g_state.event_count - 240 : 0)
+                   : g_state.event_count)
             : (std::getenv("WN_FULL_EVENTS") != nullptr
                    ? 0
                    : (g_state.event_count > 200 ? g_state.event_count - 200 : 0));
@@ -2374,13 +3157,14 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(g_state.arg1s[i]),
                     static_cast<unsigned long long>(g_state.arg2s[i]),
                     static_cast<unsigned long long>(g_state.stacks[i]));
-        if (std::getenv("WN_EVENT_DETAIL") != nullptr && ((i >= 20 && i <= 41) || i >= 48)) {
-            std::printf("[ARGS %3llu] x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx\n",
+        if (event_detail && ((i >= 20 && i <= 41) || i >= 48)) {
+            std::printf("[ARGS %3llu] x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx\n",
                         static_cast<unsigned long long>(i),
                         static_cast<unsigned long long>(g_state.arg3s[i]),
                         static_cast<unsigned long long>(g_state.arg4s[i]),
                         static_cast<unsigned long long>(g_state.arg5s[i]),
-                        static_cast<unsigned long long>(g_state.arg6s[i]));
+                        static_cast<unsigned long long>(g_state.arg6s[i]),
+                        static_cast<unsigned long long>(g_state.arg7s[i]));
             std::printf("[MEM  %3llu] pre=[0x%llx,0x%llx] post=[0x%llx,0x%llx]\n",
                         static_cast<unsigned long long>(i),
                         static_cast<unsigned long long>(g_state.pre_arg1[i]),
@@ -2388,20 +3172,46 @@ int main(int argc, char** argv) {
                         static_cast<unsigned long long>(g_state.post_arg1[i]),
                         static_cast<unsigned long long>(g_state.post_arg2[i]));
         }
-        if (std::getenv("WN_EVENT_DETAIL") != nullptr && ((i >= 17 && i <= 41) || i >= 48)) {
+        if (event_detail && ((i >= 17 && i <= 41) || i >= 48)) {
+            const int stack_words = std::getenv("WN_DEEP_STACK") != nullptr ? 48 : 16;
             std::printf("[STACK %3llu]", static_cast<unsigned long long>(i));
-            for (int word = 0; word < 16; ++word) {
+            for (int word = 0; word < stack_words; ++word) {
                 std::printf(" %llx", static_cast<unsigned long long>(g_state.stack_words[i][word]));
             }
             std::printf("\n");
         }
+        if (std::getenv("WN_TRACE_CREATE") != nullptr && i == 477) {
+            const auto dump_guest = [](const char* label, std::uint64_t pointer, std::size_t size) {
+                std::printf("[CREATE] %s @0x%llx\n", label,
+                            static_cast<unsigned long long>(pointer));
+                for (std::size_t offset = 0; offset < size; offset += 32) {
+                    std::printf("[CREATE]   +%03zx:", offset);
+                    for (std::size_t word = 0; word < 32 && offset + word < size; word += 4) {
+                        std::uint32_t value = 0;
+                        std::memcpy(&value,
+                                    reinterpret_cast<const void*>(
+                                        static_cast<std::uintptr_t>(pointer + offset + word)),
+                                    sizeof(value));
+                        std::printf(" %08x", value);
+                    }
+                    std::printf("\n");
+                }
+            };
+            dump_guest("ProcessObjectAttributes", g_state.arg4s[i], 0x30);
+            dump_guest("ThreadObjectAttributes", g_state.arg5s[i], 0x30);
+            dump_guest("ProcessParameters", g_state.stack_words[i][0], 0x120);
+            dump_guest("CreateInfo", g_state.stack_words[i][1], 0x60);
+            dump_guest("AttributeList", g_state.stack_words[i][2], 0x80);
+        }
     }
     const bool clean_exit = g_state.crash_signal == 0 && kernel.termination_requested() &&
                             kernel.exit_status() == 0;
+    const bool cmd_root = windroid::RealModuleLoader::normalize_module_name(root_name) == "cmd.exe";
     if (clean_exit && g_state.bad_traps == 0 && g_state.bad_outcomes == 0) {
-        std::printf("[PASS] real ARM64 ntdll loader initialized cmd.exe and the process exited with status 0\n");
+        std::printf("[PASS] real ARM64 ntdll loader initialized %s and the process exited with status 0\n",
+                    root_name.c_str());
         bool outputs_ok = true;
-        if (expect_cmd_outputs) {
+        if (expect_cmd_outputs && cmd_root) {
             const auto read_output = [](const std::filesystem::path& path) {
                 std::string contents;
                 std::FILE* const file = std::fopen(path.string().c_str(), "rb");
@@ -2439,16 +3249,18 @@ int main(int argc, char** argv) {
             }
         }
         if (outputs_ok) {
-            std::printf("result: PASS real Windows ARM64 cmd.exe ran in-process and exited cleanly\n");
+            std::printf("result: PASS real Windows ARM64 %s ran in-process and exited cleanly\n",
+                        root_name.c_str());
             return 0;
         }
     }
-    std::printf("[FAIL] real Windows ARM64 cmd.exe did not complete cleanly "
+    std::printf("[FAIL] real Windows ARM64 %s did not complete cleanly "
                 "(crash_signal=%d bad_traps=%llu bad_outcomes=%llu exit_status=0x%x)\n",
+                root_name.c_str(),
                 static_cast<int>(g_state.crash_signal),
                 static_cast<unsigned long long>(g_state.bad_traps),
                 static_cast<unsigned long long>(g_state.bad_outcomes),
                 kernel.termination_requested() ? kernel.exit_status() : 0xFFFFFFFFu);
-    std::printf("result: FAIL real Windows ARM64 cmd.exe run\n");
+    std::printf("result: FAIL real Windows ARM64 %s run\n", root_name.c_str());
     return 1;
 }

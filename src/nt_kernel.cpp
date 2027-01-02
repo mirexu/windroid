@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "windroid/nt_status.hpp"
@@ -123,6 +125,8 @@ void NtKernel::register_builtin_handlers() {
                                       &NtKernel::handle_query_system_information);
     (void)syscalls_.register_handler("NtQuerySystemInformationEx",
                                       &NtKernel::handle_query_system_information_ex);
+    (void)syscalls_.register_handler("NtAlpcSetInformation",
+                                      &NtKernel::handle_alpc_set_information);
     (void)sync_services_.register_handlers(syscalls_);
     section_services_.register_handlers(syscalls_);
     (void)file_services_.register_handlers(syscalls_);
@@ -157,6 +161,16 @@ TrapOutcome NtKernel::dispatch(TrapFrame& frame, std::uint32_t instruction) noex
     file_services_.set_extended_argument_reader(saved_reader, saved_reader_context);
     g_current_kernel = previous;
     return outcome;
+}
+
+std::uint64_t NtKernel::close_handle(std::uint64_t raw) noexcept {
+    SyscallCall call{};
+    call.arguments[0] = raw;
+    NtKernel* const previous = g_current_kernel;
+    g_current_kernel = this;
+    const std::uint64_t status = handle_close(call);
+    g_current_kernel = previous;
+    return status;
 }
 
 std::uint64_t NtKernel::handle_close(SyscallCall& call) noexcept {
@@ -220,6 +234,9 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory(SyscallCall& call) noexce
     }
     const std::uint32_t allocation_type = static_cast<std::uint32_t>(call.arguments[4]);
     const std::uint32_t protection = static_cast<std::uint32_t>(call.arguments[5]);
+    // A null base chooses a fresh allocation even for commit-only requests, so
+    // rollback must release the whole allocation rather than decommit it.
+    const bool new_allocation = base == 0 || (allocation_type & kMemReserve) != 0;
     const std::uint32_t status =
         kernel->address_space_.allocate(&base, &size, allocation_type, protection);
     if (status != kStatusSuccess) {
@@ -230,7 +247,7 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory(SyscallCall& call) noexce
         // Best-effort rollback so a failed call leaves no hidden allocation.
         std::uint64_t rollback_base = base;
         std::uint64_t rollback_size = 0;
-        if ((allocation_type & kMemReserve) != 0) {
+        if (new_allocation) {
             (void)kernel->address_space_.free(&rollback_base, &rollback_size, kMemRelease);
         } else {
             rollback_size = size;
@@ -264,6 +281,7 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory_ex(SyscallCall& call) noe
     }
     const std::uint32_t allocation_type = static_cast<std::uint32_t>(call.arguments[3]);
     const std::uint32_t protection = static_cast<std::uint32_t>(call.arguments[4]);
+    const bool new_allocation = base == 0 || (allocation_type & kMemReserve) != 0;
     // MEM_TOP_DOWN is a placement hint; allocate from the normal range until
     // top-down placement is modelled.
     constexpr std::uint32_t kMemTopDown = 0x00100000u;
@@ -276,7 +294,7 @@ std::uint64_t NtKernel::handle_allocate_virtual_memory_ex(SyscallCall& call) noe
         !write_guest_u64(call.arguments[2], size)) {
         std::uint64_t rollback_base = base;
         std::uint64_t rollback_size = 0;
-        if ((allocation_type & kMemReserve) != 0) {
+        if (new_allocation) {
             (void)kernel->address_space_.free(&rollback_base, &rollback_size, kMemRelease);
         } else {
             rollback_size = size;
@@ -303,6 +321,11 @@ std::uint64_t NtKernel::handle_free_virtual_memory(SyscallCall& call) noexcept {
     }
     const std::uint32_t free_type = static_cast<std::uint32_t>(call.arguments[3]);
     const std::uint32_t status = kernel->address_space_.free(&base, &size, free_type);
+    if (std::getenv("WN_TRACE_VM") != nullptr) {
+        std::printf("[WNVM] free base=0x%llx size=0x%llx type=0x%x -> 0x%x\n",
+                    static_cast<unsigned long long>(base),
+                    static_cast<unsigned long long>(size), free_type, status);
+    }
     if (status != kStatusSuccess) {
         return status;
     }
@@ -531,12 +554,61 @@ std::uint64_t NtKernel::handle_query_system_information(SyscallCall& call) noexc
     // SystemEmulationBasicInformation (0x3E) returns the same
     // SYSTEM_BASIC_INFORMATION as SystemBasicInformation on ARM64; ntdll's
     // process initialization treats a failure of this query as fatal.
+    if (info_class == 1u) {  // SystemProcessorInformation (12-byte legacy query)
+        // SYSTEM_PROCESSOR_INFORMATION: USHORT ProcessorArchitecture, Level,
+        // Revision, MaximumProcessors; ULONG ProcessorFeatureBits.
+        // PROCESSOR_ARCHITECTURE_ARM64 is 12. smss.exe uses this class to choose
+        // its native architecture-specific startup path. Optional feature bits
+        // stay clear rather than claiming instructions the runtime does not
+        // guarantee.
+        constexpr std::size_t kProcessorInfoSize = 12;
+        if (return_length != 0 &&
+            !write_guest_u32(return_length, static_cast<std::uint32_t>(kProcessorInfoSize))) {
+            return kStatusAccessViolation;
+        }
+        if (length < kProcessorInfoSize) {
+            return kStatusInfoLengthMismatch;
+        }
+        if (buffer == 0) {
+            return kStatusAccessViolation;
+        }
+        std::byte raw[kProcessorInfoSize] = {};
+        put_u16(raw, 0, 12);  // PROCESSOR_ARCHITECTURE_ARM64
+        put_u16(raw, 6, 1);   // MaximumProcessors
+        if (!write_guest_bytes(buffer, raw, kProcessorInfoSize)) {
+            return kStatusAccessViolation;
+        }
+        return kStatusSuccess;
+    }
+    if (info_class == 0x9du) {  // SystemManufacturingInformation
+        // SYSTEM_MANUFACTURING_INFORMATION on 64-bit Windows (24 bytes):
+        //   ULONG Options (bit 0 = manufacturing mode); 4 bytes padding;
+        //   UNICODE_STRING ProfileName (16 bytes).
+        // A retail installation is not in manufacturing mode and has no
+        // profile name. Keep the profile buffer NULL and the string empty.
+        constexpr std::size_t kManufacturingSize = 24;
+        if (return_length != 0 &&
+            !write_guest_u32(return_length, static_cast<std::uint32_t>(kManufacturingSize))) {
+            return kStatusAccessViolation;
+        }
+        if (length < kManufacturingSize) {
+            return kStatusInfoLengthMismatch;
+        }
+        if (buffer == 0) {
+            return kStatusAccessViolation;
+        }
+        std::byte raw[kManufacturingSize] = {};
+        if (!write_guest_bytes(buffer, raw, kManufacturingSize)) {
+            return kStatusAccessViolation;
+        }
+        return kStatusSuccess;
+    }
     if (info_class != 0u && info_class != 0x3eu) {
         if (info_class == 0x37u) {  // SystemNumaProcessorMap
             constexpr std::size_t kMapSize = 0x408;
             if (length < kMapSize) {
                 if (return_length != 0) {
-                    (void)write_guest_u64(return_length, kMapSize);
+                    (void)write_guest_u32(return_length, static_cast<std::uint32_t>(kMapSize));
                 }
                 return kStatusInfoLengthMismatch;
             }
@@ -548,7 +620,8 @@ std::uint64_t NtKernel::handle_query_system_information(SyscallCall& call) noexc
             if (!write_guest_bytes(buffer, raw, kMapSize)) {
                 return kStatusAccessViolation;
             }
-            if (return_length != 0 && !write_guest_u64(return_length, kMapSize)) {
+            if (return_length != 0 &&
+                !write_guest_u32(return_length, static_cast<std::uint32_t>(kMapSize))) {
                 return kStatusAccessViolation;
             }
             return kStatusSuccess;
@@ -613,7 +686,28 @@ std::uint64_t NtKernel::handle_query_system_information_ex(SyscallCall& call) no
     const std::uint64_t output = call.arguments[3];
     const std::uint64_t output_length = call.arguments[4];
     const std::uint64_t return_length = call.arguments[5];
-    if (info_class != 0x6bu) {  // SystemLogicalProcessorAndGroupInformation
+    if (info_class == 0xe6u) {
+        // SystemSupportedPowerActions (0xE6), queried by smss.exe with an
+        // 8-byte input buffer. The result is a zero-terminated ULONG array.
+        // A single zero terminator reports no extra supported actions and
+        // keeps the boot-time power policy probe on its normal path.
+        constexpr std::uint32_t kActionsBytes = 4;
+        if (output == 0 || output_length < kActionsBytes) {
+            if (return_length != 0 &&
+                !write_guest_u32(return_length, kActionsBytes)) {
+                return kStatusAccessViolation;
+            }
+            return kStatusBufferTooSmall;
+        }
+        const std::byte terminator[kActionsBytes] = {};
+        if (!write_guest_bytes(output, terminator, kActionsBytes) ||
+            (return_length != 0 &&
+             !write_guest_u32(return_length, kActionsBytes))) {
+            return kStatusAccessViolation;
+        }
+        return kStatusSuccess;
+    }
+    if (info_class != 0x6bu) {  // SystemLogicalProcessorInformationEx
         return kStatusNotImplemented;
     }
     if (input == 0 || input_length < 4) {
@@ -623,34 +717,90 @@ std::uint64_t NtKernel::handle_query_system_information_ex(SyscallCall& call) no
     std::memcpy(&relationship,
                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(input)),
                 sizeof(relationship));
-    if (relationship != 4u) {  // RelationGroup
+    // 0 Core, 1 NumaNode, 2 Cache, 3 Package, 4 Group, 5 Die,
+    // 6 NumaNodeEx, 7 Module (LOGICAL_PROCESSOR_RELATIONSHIP).
+    if (relationship > 7u) {
         return kStatusInvalidParameter;
     }
-    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX for RelationGroup with one group
-    // and one active processor (80 bytes on ARM64).
-    constexpr std::size_t kGroupInfoSize = 0x50;
-    if (output_length < kGroupInfoSize) {
-        if (return_length != 0 && !write_guest_u64(return_length, kGroupInfoSize)) {
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX for a single active processor.
+    // RelationCache has an extra 8-byte tail before its GROUP_AFFINITY.
+    // RelationGroup is 80 bytes; processor/NUMA relationships are 48 bytes.
+    const std::size_t required =
+        relationship == 4u ? 0x50u : relationship == 2u ? 0x38u : 0x30u;
+    if (std::getenv("WN_TRACE_TOPOLOGY") != nullptr) {
+        std::fprintf(stderr,
+                     "[wnkernel] NtQuerySystemInformationEx class=0x%x relationship=%u in=%llu out_len=%llu out=%08llx\n",
+                     info_class, relationship,
+                     static_cast<unsigned long long>(input_length),
+                     static_cast<unsigned long long>(output_length),
+                     static_cast<unsigned long long>(output));
+    }
+    if (output_length < required || output == 0) {
+        if (return_length != 0 && !write_guest_u32(return_length, static_cast<std::uint32_t>(required))) {
             return kStatusAccessViolation;
         }
         return kStatusInfoLengthMismatch;
     }
-    if (output == 0) {
+    std::byte raw[0x50] = {};
+    put_u32(raw, 0, relationship);
+    put_u32(raw, 4, static_cast<std::uint32_t>(required));
+    if (relationship == 4u) {
+        put_u16(raw, 8, 1);        // MaximumGroupCount
+        put_u16(raw, 10, 1);       // ActiveGroupCount
+        raw[0x20] = std::byte{1};  // MaximumProcessorCount
+        raw[0x21] = std::byte{1};  // ActiveProcessorCount
+        put_u64(raw, 0x48, 1);     // ActiveProcessorMask
+    } else if (relationship == 2u) {
+        raw[8] = std::byte{1};     // Level
+        raw[9] = std::byte{8};     // Associativity
+        put_u16(raw, 10, 64);      // LineSize
+        put_u32(raw, 12, 32768);   // CacheSize
+        put_u32(raw, 16, 0);       // CacheUnified
+        put_u16(raw, 38, 1);       // GroupCount
+        put_u64(raw, 40, 1);       // GroupMask[0].Mask
+    } else if (relationship == 1u || relationship == 6u) {
+        // NUMA_NODE_RELATIONSHIP / NumaNodeEx: NodeNumber=0, GroupCount at
+        // 22, affinity at 24. NumaNodeEx is relationship 6.
+        put_u16(raw, 30, 1);
+        put_u64(raw, 32, 1);
+    } else {
+        // PROCESSOR_RELATIONSHIP (Core=0, Package=3, Die=5, Module=7):
+        // one group with affinity for processor zero.
+        put_u16(raw, 30, 1);    // GroupCount
+        put_u64(raw, 32, 1);    // GroupMask[0].Mask
+    }
+    if (!write_guest_bytes(output, raw, required)) {
         return kStatusAccessViolation;
     }
-    std::byte raw[kGroupInfoSize] = {};
-    put_u32(raw, 0, 4);  // Relationship = RelationGroup
-    put_u32(raw, 4, kGroupInfoSize);
-    put_u16(raw, 8, 1);   // MaximumGroupCount
-    put_u16(raw, 10, 1);  // ActiveGroupCount
-    raw[0x20] = std::byte{1};  // MaximumProcessorCount
-    raw[0x21] = std::byte{1};  // ActiveProcessorCount
-    put_u64(raw, 0x48, 1);     // ActiveProcessorMask
-    if (!write_guest_bytes(output, raw, kGroupInfoSize)) {
+    if (return_length != 0 && !write_guest_u32(return_length, static_cast<std::uint32_t>(required))) {
         return kStatusAccessViolation;
     }
-    if (return_length != 0 && !write_guest_u64(return_length, kGroupInfoSize)) {
-        return kStatusAccessViolation;
+    return kStatusSuccess;
+}
+
+std::uint64_t NtKernel::handle_alpc_set_information(SyscallCall& call) noexcept {
+    // NtAlpcSetInformation: x0 = port handle, x1 = information class,
+    // x2 = information buffer, x3 = information length.
+    // Class 2 is AlpcAssociateCompletionPortInformation, whose input is
+    // { HANDLE CompletionPort; PVOID CompletionKey; } (16 bytes on ARM64).
+    // smss.exe associates a completion port with its ALPC port early in
+    // startup. The synthetic ALPC port is synchronous and has no completion
+    // queue yet, so record the request as satisfied without dispatching
+    // completions. Rejecting it sends smss.exe into its hard-error path.
+    constexpr std::uint32_t kAssociateCompletionPort = 2;
+    constexpr std::uint64_t kAssociateInfoSize = 16;
+    const std::uint64_t port = call.arguments[0];
+    const std::uint32_t info_class = static_cast<std::uint32_t>(call.arguments[1]);
+    const std::uint64_t info = call.arguments[2];
+    const std::uint64_t length = call.arguments[3];
+    if (port == 0 || info == 0) {
+        return kStatusInvalidParameter;
+    }
+    if (info_class != kAssociateCompletionPort) {
+        return kStatusNotImplemented;
+    }
+    if (length != kAssociateInfoSize) {
+        return kStatusInfoLengthMismatch;
     }
     return kStatusSuccess;
 }

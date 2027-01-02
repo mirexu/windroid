@@ -92,6 +92,8 @@ inline constexpr std::uint32_t kPageExecuteWriteCopy = 0x80;
 // AllocationAttributes accepted by NtCreateSection.
 inline constexpr std::uint32_t kSecFile = 0x00080000;
 inline constexpr std::uint32_t kSecImage = 0x01000000;
+// The view's protection and mapping are fixed for its lifetime.
+inline constexpr std::uint32_t kSecNoChange = 0x00400000;
 inline constexpr std::uint32_t kSecReserve = 0x04000000;
 inline constexpr std::uint32_t kSecCommit = 0x08000000;
 inline constexpr std::uint32_t kSecNoCache = 0x10000000;
@@ -191,8 +193,9 @@ struct MapViewRequest {
 //     *handle null -> INVALID_PARAMETER; page_protection not one of the eight
 //     PAGE_* values -> INVALID_PAGE_PROTECTION; maximum_size 0 or rounding
 //     overflow -> INVALID_PARAMETER; SEC_IMAGE/SEC_FILE/SEC_PROTECTED_IMAGE set
-//     -> INVALID_PARAMETER; SEC_RESERVE/SEC_LARGE_PAGES/SEC_WRITE_COMBINE or an
-//     unknown bit -> NOT_SUPPORTED; name invalid (empty only allowed when
+//     -> INVALID_PARAMETER; SEC_COMMIT|SEC_NO_CHANGE is accepted and recorded;
+//     SEC_RESERVE/SEC_LARGE_PAGES/SEC_WRITE_COMBINE or an unknown bit ->
+//     NOT_SUPPORTED; name invalid (empty only allowed when
 //     name==nullptr, see below) or already taken -> OBJECT_NAME_INVALID /
 //     OBJECT_NAME_COLLISION. ntdll passes an explicit length; here a
 //     std::u16string_view name of empty() with a non-null data() is treated as
@@ -301,6 +304,14 @@ public:
     // Closes one handle. Unknown handles yield INVALID_HANDLE. Closing the last
     // handle of a named section removes its name; views keep the body alive.
     std::uint32_t close_handle(std::uint64_t handle);
+
+    // Duplicates an open section handle within the same process. On success
+    // `duplicate` receives a distinct handle referring to the same section and
+    // raises its handle reference count; closing the source leaves the
+    // duplicate (and any views) valid. A null output or unknown source yields
+    // INVALID_PARAMETER or INVALID_HANDLE respectively.
+    std::uint32_t duplicate_handle(std::uint64_t handle, std::uint32_t desired_access,
+                                   std::uint64_t* duplicate);
 
     // Opens an existing named section and returns a new handle. `desired_access`
     // is recorded on the handle; access checks are not enforced in M2. An empty

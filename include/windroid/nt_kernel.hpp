@@ -87,6 +87,11 @@ public:
     // Windows thread per kernel instance until threading is introduced.
     TrapOutcome dispatch(TrapFrame& frame, std::uint32_t instruction) noexcept;
 
+    // Closes one handle through the built-in managers (sync objects, sections,
+    // files). Host front-ends that augment NtClose can delegate ordinary
+    // handles here after handling their own synthetic handles.
+    std::uint64_t close_handle(std::uint64_t raw) noexcept;
+
     // Set by NtTerminateProcess for the current process. The Android host
     // layer is responsible for turning this flag into process exit.
     bool termination_requested() const noexcept { return termination_requested_; }
@@ -110,6 +115,7 @@ private:
     static std::uint64_t handle_query_virtual_memory(SyscallCall& call) noexcept;
     static std::uint64_t handle_query_system_information(SyscallCall& call) noexcept;
     static std::uint64_t handle_query_system_information_ex(SyscallCall& call) noexcept;
+    static std::uint64_t handle_alpc_set_information(SyscallCall& call) noexcept;
 
     // Declaration order matters: trap_ references syscalls_, section_services_
     // references address_space_, and the service members are constructed

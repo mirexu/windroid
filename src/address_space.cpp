@@ -142,7 +142,7 @@ std::uint32_t AddressSpace::allocate(std::uint64_t* base, std::uint64_t* size,
     if (allocation_type == 0 || (allocation_type & ~kAllowedTypes) != 0) {
         return kStatusInvalidParameter;
     }
-    const bool reserve = (allocation_type & kMemReserve) != 0;
+    bool reserve = (allocation_type & kMemReserve) != 0;
     const bool commit = (allocation_type & kMemCommit) != 0;
     if (commit && !is_valid_protection(protection)) {
         return kStatusInvalidPageProtection;
@@ -158,6 +158,13 @@ std::uint32_t AddressSpace::allocate(std::uint64_t* base, std::uint64_t* size,
     }
 
     const std::uint64_t hint = *base;
+    // Windows accepts MEM_COMMIT without MEM_RESERVE when the caller lets the
+    // kernel choose the address (*base == 0). The new allocation is implicitly
+    // reserved and committed; commit-only over an explicit hint remains
+    // limited to an existing reservation.
+    if (hint == 0 && !reserve) {
+        reserve = true;
+    }
     std::uint64_t chosen_base = 0;
     if (hint == 0) {
         // Kernel picks the lowest free range aligned to allocation granularity.
@@ -259,9 +266,10 @@ std::uint32_t AddressSpace::free(std::uint64_t* base, std::uint64_t* size,
     const std::uint64_t page = config_.page_size;
 
     if (free_type == kMemRelease) {
-        if (*size != 0) {
-            return kStatusInvalidParameter;
-        }
+        // Win11 ARM64 ntdll passes the original allocation size when releasing
+        // a region (observed in RtlQueryRegistryValuesEx cleanup). Windows
+        // ignores RegionSize for MEM_RELEASE and releases the whole allocation;
+        // the output size is still normalized to zero below.
         const std::uint64_t allocation = *base;
         if (allocation < config_.minimum_address || allocation >= config_.limit_address ||
             (allocation % page) != 0) {

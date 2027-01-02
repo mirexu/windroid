@@ -441,7 +441,7 @@ int main(int argc, char** argv) {
     const windroid::SyscallEntry* const create_file_entry =
         kernel.syscalls().find("NtCreateFile");
     const bool bind_ok = bind_report.bound == services.size() && bind_report.issues.empty() &&
-        kernel.syscalls().handler_count() == 29 &&
+        kernel.syscalls().handler_count() == 30 &&
                          kernel.syscalls().bound_count() == services.size() &&
                          close_entry != nullptr &&
                          close_entry->number == kSsnClose &&
