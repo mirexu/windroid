@@ -12,6 +12,8 @@
 **v0.7.0 真机结果（2027-01-01，HONOR BKQ-AN00 / Android 17 API 37 / arm64-v8a）**：经系统文件选择器导入用户自备的 `cmd-core` `.wdimg` 后自动重跑，六阶段 **70/70 PASS**（14+20+13+18+1+4，`exit=0`，`elapsedMs=1416`）。第六阶段真实 `cmd.exe` 输出 `Microsoft Windows [Version 10.0.26300.0]` 与 437 字节 `C:\` 目录列表（卷标 `WinDroid`）。报告见 [`docs/evidence/windroid-image-import-v070-probe-report.txt`](../docs/evidence/windroid-image-import-v070-probe-report.txt)、[导入后界面](../docs/evidence/windroid-image-imported-v070-honor-bkq-an00.png)。清空样本后的导入前基线为 **47/47**（[截图](../docs/evidence/windroid-image-before-import-v070-honor-bkq-an00.png)）；v0.6.0 历史证据见[报告](../docs/evidence/app-domain-real-cmd-exec-honor-bkq-an00.txt)与[终端截图](../docs/evidence/app-domain-real-cmd-terminal-honor-bkq-an00.png)。
 
 > **边界**：它仍是研究原型，不是通用 Windows 运行器。真实执行仅覆盖当前受控 `wnrealinit` 路径中的 `cmd.exe` 内置命令；没有交互式控制台、完整 Win32k/GUI、网络、音频、多进程会话与通用兼容层。v0.7.0 的 `.wdimg` 导入只接受固定 8 文件 `cmd-core` 配置，是受控精简文件导入，**不是**完整 WIM/ISO 展开或系统启动；完整镜像展开与启动链是后续路线。**仓库、APK 与 CI 均不包含微软二进制**；可选阶段所需文件由用户自备、仅放在设备 App 私有目录，缺失时该阶段干净 `SKIP` 并以 0 退出。App 是 **debug 签名**，只适合开发/测试设备，不是正式发布包。设计与限制见 [ADR-0008](../docs/adr/0008-real-cmd-execution.md) 与 [ADR-0009](../docs/adr/0009-slim-image-import.md)。
+>
+> **分支状态（2027-01-02，`bringup/smss-real-image` 实验分支）**：本文件描述 v0.7.0 发布基线。实验分支的真实 `smss.exe` 启动**未完成**、不属于 v0.7.0；`WN_SYNC_TP`、`WN_BYPASS_SMSS_INIT` 仅用于宿主探针诊断，非生产功能。仓库不存在 `RegistryHive`/离线 Hive 解析器，也未注册 `NtEnumerateKey`；当前实验分支宿主为 30 个内置核心服务名、共 64 个注册服务名（见 [NT 接口台账](../docs/research/nt-interface-ledger.md)）。
 
 ## 规格
 

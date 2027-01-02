@@ -2,6 +2,7 @@
 
 > 文档不承诺日历日期；每个里程碑用**可复现的退出标准**定义“完成”。
 > 当前阶段：**v0.7.0（2027-01-01）——在 v0.6.0 M2 真机里程碑（70/70）之上加入用户自备 `.wdimg` 精简镜像的工具与 App 内校验导入**：清空样本后 47/47，经系统文件选择器导入 `cmd-core` 镜像后自动重跑为 70/70，故意损坏的镜像被拒绝且保留旧树。当前仍是**受控研究原型**；`cmd-core` 只是当前已验证的精简配置，**不是完整的 Windows 镜像展开或系统启动**。下一步转向真实镜像完整展开、启动链（`smss`/`csrss`/`wininit` 等）与通用子系统适配。
+> 分支状态（2027-01-02，`bringup/smss-real-image` 实验分支）：在 v0.7.0 基线上做实验性真实镜像 `smss.exe` 启动探索；真实启动链**未完成**、不属于 v0.7.0，M3 仍是部分基础落地。当前无离线 Hive 解析器、无 `NtEnumerateKey`；真实探针路径的注册表仍是宿主侧合成/固定查询，可单测的内存注册表服务已另行入库但尚未接入真实探针（见 [NT 接口台账](research/nt-interface-ledger.md)）。线程运行时与进程创建是前置缺口（见 [线程池路径与启动阻塞点](research/threadpool-path.md)）。`WN_SYNC_TP`、`WN_BYPASS_SMSS_INIT` 是诊断捷径，非生产功能。
 > 状态标记：`[x]` 已完成 · `[~]` 进行中（含已达成退出标准但仍有后续工程）· `[ ]` 未开始 · `?` 待真机验证。
 
 ## M0 · 架构与基石
@@ -11,7 +12,7 @@
 - [x] 可行性调研与路线比较
 - [x] 架构文档、9 个 ADR（0001–0009）、社区协作规范与模板
 - [x] GitHub 仓库、CI（Ubuntu GCC/Clang + Windows MSVC + Ubuntu arm64 原生探针）、议题与社区模板
-- [x] 核心模块：PE32+/API Set/真实镜像加载器、ARM64 服务桩扫描/门控改写、按名字注册与按 SSN 绑定的系统调用表、完整单元测试（154 项）
+- [x] 核心模块：PE32+/API Set/真实镜像加载器、ARM64 服务桩扫描/门控改写、按名字注册与按 SSN 绑定的系统调用表、完整单元测试（v0.7.0 时点 154 项；当前实验分支工作树 188，2027-01-02 重建二进制 188/188 快照，数量以 [NT 接口台账](research/nt-interface-ledger.md) 为准）
 - [~] 真实手机兼容性矩阵：已在 HONOR BKQ-AN00（Android 17 / API 37，4 KiB 内核页但要求 ELF 16 KiB 对齐）验证 App 域 **70/70**（v0.6.0，含用户自备真实 Windows 树）；更多 SoC/厂商/Android 版本待补
 - [x] 真实 Windows Arm 镜像验证：Windows 11 ARM64 build 26300.9457 的 `ntdll`（2509 命名导出 / 979 服务桩 / 489 唯一 SSN）与 `win32u`（1552 / 1499 / 1499）全部 16 字节对齐；详见 [真实镜像验证](research/real-windows-images.md)。扩大系统 build 与版本范围仍待做
 - [x] Android NDK `arm64-v8a` 交叉编译六个原生探针与 APK
@@ -40,8 +41,8 @@
 - [x] 进入真实 `LdrInitializeThunk` → `LdrpInitialize` 路径完成 `cmd.exe` 的 DLL 解析与初始化；在真机进程内执行真实 `cmd.exe /c ver` 与 `/c dir C:\` 并正常退出，`ntdll` 初始化无未处理异常。
 - [x] 真实结果校验：`Microsoft Windows [Version 10.0.26300.0]`、437 字节 `C:\` 目录列表（卷标 `WinDroid`）；App 域 70/70，报告与截图见 [evidence](evidence/README.md)。
 - [x] 宿主 arm64 探针 `wnrealinit`（宿主内存页后备、宿主目录文件后端、Peb/Teb、NLS/MUI、KnownDlls/区段物化、用户态加载器执行与验证、可选研究诊断开关）封装进 App 第六阶段。
-- [x] 文件与卷扩展：`NtQueryDirectoryFileEx`、`NtQueryAttributesFile`、`NtQueryFullAttributesFile`、`NtQueryVolumeInformationFile`、`NtSetInformationFile`（位置/删除/重命名）、`NtQueryInformationFile` 多类、真实 `FILE_FS_*` 信息布局与内存页视图。核心单测 154 项。
-- [x] `NtKernel` 真实宿主页后备 `VirtualMemoryBackend`/`GuestMemory`、内存页 `munmap/mprotect` 镜像、SIGSYS 嵌套分派与 `NtContinue`/CONTEXT 恢复；Windows 语义本轮路径已覆盖内存/同步/文件/区段/注册表/系统与进程查询等 40 个绑定处理器。
+- [x] 文件与卷扩展：`NtQueryDirectoryFileEx`、`NtQueryAttributesFile`、`NtQueryFullAttributesFile`、`NtQueryVolumeInformationFile`、`NtSetInformationFile`（位置/删除/重命名）、`NtQueryInformationFile` 多类、真实 `FILE_FS_*` 信息布局与内存页视图。核心单测 154 项（v0.6.0/v0.7.0 时点；当前实验分支 188，2027-01-02 重建二进制 188/188 快照，见 [NT 接口台账](research/nt-interface-ledger.md)）。
+- [x] `NtKernel` 真实宿主页后备 `VirtualMemoryBackend`/`GuestMemory`、内存页 `munmap/mprotect` 镜像、SIGSYS 嵌套分派与 `NtContinue`/CONTEXT 恢复；Windows 语义本轮路径已覆盖内存/同步/文件/区段/合成注册表查询/系统与进程查询等 40 个绑定处理器（v0.6.0 时点；当前实验分支内置核心 30 个、宿主共注册 64 个服务名，见 [NT 接口台账](research/nt-interface-ledger.md)）。
 - [~] 区段与文件服务已通用化到真机执行所需程度；剩余通用项：完整 `MEM_IMAGE`/写时复制/控制区、全量 `NtQueryVirtualMemory` 类、异步 I/O、锁与 oplock、重解析点/ACL 等。
 - [ ] 交互式控制台/CSR：当前 `wnrealinit` 通过 `/c` 命令重定向到 `C:\` 文件与宿主侧最小垫片验证内置命令输出，尚无真实 console/CSR/ConDrv 与交互输入输出。
 - [ ] 通用线程/多进程：`NtCreateThreadEx`/完整 `NtCreateProcessEx`/APC/异常分发/TLS、fork 服务器最小版；当前真实 `cmd.exe` 路径在单研究探针线程中运行。
@@ -55,17 +56,18 @@
 - [~] v0.7.0 用户自备镜像打包/导入：`tools/windroid_image.py` 与 App `ImageImporter` 仅支持 `windroid-image/1`、ARM64、精确 8 文件 `cmd-core` 白名单；清空后真机导入 → 70/70，损坏镜像拒绝且保留旧树（[ADR-0009](adr/0009-slim-image-import.md)）。**尚不支持**直接读取/展开真实 WIM/ESD/ISO、完整系统树、注册表配置单元/驱动/启动文件或其它 profile；不得把此阶段描述为通用镜像展开。
 - [ ] 真实 Windows 镜像完整展开与安装布局：合法读取 WIM/ESD/ISO（或明确的双阶段宿主机展开工具），完整 `Windows/System32`、`WinSxS`、`SysWOW64`、驱动/配置单元、`System32\config`、`Boot`/`EFI` 等；保持清单校验与原子替换，大文件与手机存储约束另行设计。
 - [~] `C:\` 宿主目录映射/文件后端已用于本轮；通用只读镜像层 + 可写覆盖层、`Z:\` 宿主目录映射、大小写不敏感与共享锁仍待补齐
-- [~] 离线注册表 Hive 解析与真机 `NtOpenKey`/`NtQueryValueKey`/`NtEnumerateKey` 等最小路径已支持加载器配置查询；写日志/覆盖层、`regedit` 可视化仍待做
+- [ ] 离线注册表 Hive 解析（`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT` 与用户 `NTUSER.DAT`）：**尚未实现**；当前树无 `RegistryHive` 解析器，也无 `NtEnumerateKey` 处理器。真实探针路径的能力仅是 `wnrealinit` 内针对加载器/`cmd.exe` 的合成/固定注册表查询（`NtOpenKey`/`NtQueryValueKey` 等，写入不持久化）；实验分支已另行入库可单测的内存键树/注册表服务代码（`include/windroid/registry.hpp`、`src/registry_*.cpp`），但尚未接入 `NtKernel`/`wnrealinit` 的真实探针路由，仍不读 Hive（以当前树与 [NT 接口台账](research/nt-interface-ledger.md) 为准，见 [注册表子系统研究](research/registry-subsystem.md)）。写日志/覆盖层、`regedit` 可视化仍待做。设计目标见 [架构 §5.8](architecture.md)
 - [ ] 对象命名空间、跨进程句柄、session 共享对象表；多进程控制台程序
 - [~] 系统信息服务已覆盖本轮 `cmd.exe` 所需的查询；`NtQuerySystemInformation` `Process`/`Thread` 等余项按需补齐
 - [ ] 子进程环境、当前目录、标准句柄继承
+- [ ] 线程运行时与进程创建（M3 前置缺口）：核心目前只跟踪一个 guest 线程；`NtWaitForSingleObject` 不阻塞（只在对象已置信号时成功），`NtWaitForMultipleObjects` 等待多于 1 个对象未实现，`NtDelayExecution` 未注册；未修改的 `smss.exe` 止于 `NtCreateUserProcess` 返回 `STATUS_NOT_IMPLEMENTED`（无该处理器）。`WN_SYNC_TP` 只是单宿主线程同步回调诊断，不是线程池实现（见 [线程池路径与启动阻塞点](research/threadpool-path.md)）
 
 **退出标准**：同时启动多个控制台程序并通过命名对象/管道通信；注册表编辑器可读；重启后覆盖层恢复。
 
 ## M4 · 用户态启动链与 ALPC
 
 - [ ] 最小 ALPC（端口、连接、消息、属性）与命名端口对象
-- [ ] 启动 `smss`/`csrss`/`wininit`/`services`/`lsass` 的最小路径
+- [ ] 启动 `smss`/`csrss`/`wininit`/`services`/`lsass` 的最小路径（实验分支仅开始 `smss` 探索，**未完成**；不属于 v0.7.0，见 [线程池路径与启动阻塞点](research/threadpool-path.md)）
 - [ ] RPC/COM 底座最小路径、WNF、事件日志、电源、时区等基础查询
 - [ ] 完整 CSR/ConDrv 控制台消息与交互式标准 I/O
 

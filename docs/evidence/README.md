@@ -2,6 +2,8 @@
 
 这里保存 WinDroid 探针在真实 Android 设备上的原始运行结果，供复查与回归对比。
 
+> 说明（2027-01-02）：以下均为已发布版本的历史真机证据（最新为 v0.7.0）。当前 `bringup/smss-real-image` 实验分支的真实 `smss.exe` 启动**尚未完成**，不属于 v0.7.0；本文件不声称这些二进制/测试结果覆盖了实验分支。实验分支当前接口与测试数量以 [NT 接口台账](../research/nt-interface-ledger.md) 为准，研究笔记见[索引](../research/README.md)。
+
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.7.0（用户自备精简镜像经 SAF 校验导入：47/47 → 70/70；损坏镜像被拒绝）
 
 | 项目 | 结果 |
@@ -15,7 +17,7 @@
 | 导入后探针 | `result=PASS checks=70 failures=0 exit=0 elapsedMs=1416`，报告时间 `2027-01-01 18:12:10`；无镜像时跳过的第四/五/六阶段现为 18/1/4 项 PASS，合计 14+20+13+18+1+4=70。真实第六阶段 `invocations=1531 events=1531 continuations=1 bad_outcomes=0 bad_traps=0 crash_signal=0`、退出码 0，`ver` 仍输出 `Microsoft Windows [Version 10.0.26300.0]`，`dir C:\` 仍为 437 字节目录列表。 |
 | 持久化检查 | `run-as ... ls -lR files/root` 仅见 8 个导入文件、`Windows`/`en-US` 目录及检测生成的 `windroid-ver.txt`（44 字节）、`windroid-dir.txt`（437 字节）；无手工拷贝样本的残留。`files/image-summary.txt` 共 91 字节，UTF-8 摘要与界面一致。 |
 | 负向真机验证 | 同一镜像副本倒数第 4096 字节 XOR `0x5A`（SHA-256 `25e153d5ba66760da5032aa35675d4fc355d384fa6a60538e31aa4032ec9fa12`），push 后再次经 SAF 导入。5 秒后界面显示红色“镜像导入失败 / 原 files/root/ 未被替换 · invalid entry CRC (expected 0x2d0de18a but got 0x84812b68)”。`image-summary.txt` 仍为 18:12:09 的旧摘要；`files/` 仅 `image-summary.txt`、`probe-report.txt`、`root`，无 staging/backup 残留；旧报告仍为 70/70、`cmd.exe` 549,888 字节时间戳未变。 |
-| 自动化 | Python 工具单测 20 项（`tests/tools/test_windroid_image.py`）：本机 Windows 19 通过、1 项大小写冲突用例因不区分大小写文件系统跳过；覆盖清单/路径冲突/CRC/截断/超限/解包等。Android APK 构建脚本 `exit 0` 并 `apksigner verify` 通过；宿主核心 C++ 单测 154 项通过（回归见构建日志/CI）。 |
+| 自动化 | Python 工具单测 20 项（`tests/tools/test_windroid_image.py`）：本机 Windows 19 通过、1 项大小写冲突用例因不区分大小写文件系统跳过；覆盖清单/路径冲突/CRC/截断/超限/解包等。Android APK 构建脚本 `exit 0` 并 `apksigner verify` 通过；宿主核心 C++ 单测 154 项通过（v0.7.0 时点，回归见构建日志/CI；当前实验分支工作树 188，2027-01-02 重建二进制 188/188 快照，见 [NT 接口台账](../research/nt-interface-ledger.md)）。 |
 
 **v0.7.0 证据文件：**
 
@@ -24,7 +26,7 @@
 - [`windroid-image-rejected-v070-honor-bkq-an00.png`](windroid-image-rejected-v070-honor-bkq-an00.png)：故意损坏镜像，界面显示“镜像导入失败；原 files/root/ 未被替换；invalid entry CRC (expected 0x2d0de18a but got 0x84812b68)”，状态卡仍是 18:12:09 已就绪旧镜像；SHA-256 `81d38bff8b2a38ed86d7ae0abf6662e5dd0439bad702ef52a6e10a0ada8eb4d9`。
 - [`windroid-image-import-v070-probe-report.txt`](windroid-image-import-v070-probe-report.txt)：真机 App 私有 `files/probe-report.txt` 原样取回（LF 规范化，14,711 字节，SHA-256 `5fbf04587134cb622c4460f593360b93a9bd86fac3333b719c5e55a88b8234ca`），含完整 `result=PASS checks=70`、导入文件的报告阶段 18/1/4 项与真实 `cmd.exe` 三条最终 PASS。不含微软二进制。
 
-**v0.7.0 边界：** 这次真机验证证明“用户自备的合法精简容器能经系统选择器安全进入 App、校验失败不破坏旧安装、成功即自动运行”。它**没有**证明 WIM/ESD/ISO 解析、完整 Windows 目录展开、驱动/注册表/启动文件安装或系统启动。当前只接受 `cmd-core` 的精确 8 个文件；`windroid_image.py` 是白名单打包器，不是通用压缩/解压器。系统启动适配属于后续阶段（[ADR-0009](../adr/0009-slim-image-import.md)、[路线图 M3](../roadmap.md)）。
+**v0.7.0 边界：** 这次真机验证证明“用户自备的合法精简容器能经系统选择器安全进入 App、校验失败不破坏旧安装、成功即自动运行”。它**没有**证明 WIM/ESD/ISO 解析、完整 Windows 目录展开、驱动/注册表/启动文件安装、注册表 Hive 解析、`NtEnumerateKey` 或系统启动；这些能力当前不存在或未完成。当前只接受 `cmd-core` 的精确 8 个文件；`windroid_image.py` 是白名单打包器，不是通用压缩/解压器。系统启动适配属于后续阶段（[ADR-0009](../adr/0009-slim-image-import.md)、[路线图 M3](../roadmap.md)）。
 
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.6.0（真实 `cmd.exe` 在 App 域进程内执行，70/70）
 
@@ -44,7 +46,7 @@
 - [`app-domain-real-cmd-exec-honor-bkq-an00.png`](app-domain-real-cmd-exec-honor-bkq-an00.png)：真机界面滚动至状态卡片处的截图（1256×2760），显示六阶段说明结尾、设备信息、应用版本 `v0.6.0`、绿色 `ALL PASS`、`70 项检查全部通过 · exit=0 · 1725 ms` 与第一阶段日志。SHA-256 `81b0fd9f397798b0e54a7053a8e9922ed9f5322934a30c7a3bfb0f87e91498a9`。
 - [`app-domain-real-cmd-terminal-honor-bkq-an00.png`](app-domain-real-cmd-terminal-honor-bkq-an00.png)：真机界面滚动至第六阶段输出后的截图（1256×2760），可见真实 `files/root/Windows/System32/cmd.exe` 路径、五模块、`bound 40 handlers`、`979 patched`、`locale.nls`、`invocations=1558 events=1558 ... crash_signal=0`、退出码 0 及三条 `[PASS]`/`result: PASS`。SHA-256 `ff64d7c1089750e5f2141c256d94ab75c92a8f442f546b12eae971067ea38e19`。
 
-证据边界：这证明了**真实 Windows 用户态代码（微软 `ntdll` 加载器、`kernelbase/kernel32/ucrtbase`、`cmd.exe`）可以在普通 Android App 进程内经 WinDroid 用户态 NT 内核完成受控执行**，是 M2 的里程碑突破；当前范围是 `wnrealinit` 研究运行时中的 `cmd.exe` 内建 `ver`/`dir` 命令与重定向输出，依赖宿主侧最小目录/NLS/注册表/MUI/CLI 垫片。它不是交互式 Windows 终端，不是任意 Windows 程序可运行，也不含 Win32k/GUI、网络、多进程会话。样本树仅用于本机验证，未提交/未随 APK 分发；复跑前需自行准备合法样本。设计记录见 [ADR-0008](../adr/0008-real-cmd-execution.md)。
+证据边界：这证明了**真实 Windows 用户态代码（微软 `ntdll` 加载器、`kernelbase/kernel32/ucrtbase`、`cmd.exe`）可以在普通 Android App 进程内经 WinDroid 用户态 NT 内核完成受控执行**，是 M2 的里程碑突破；当前范围是 `wnrealinit` 研究运行时中的 `cmd.exe` 内建 `ver`/`dir` 命令与重定向输出，依赖宿主侧最小目录/NLS/合成注册表/MUI/CLI 垫片。它不是交互式 Windows 终端，不是任意 Windows 程序可运行，也不含 Win32k/GUI、网络、多进程会话。样本树仅用于本机验证，未提交/未随 APK 分发；复跑前需自行准备合法样本。设计记录见 [ADR-0008](../adr/0008-real-cmd-execution.md)。
 
 ## 2027-01-01 · HONOR BKQ-AN00 · Android 17 / API 37 · v0.5.0（五阶段，含真实 `cmd.exe` 静态加载验证，66/66）
 
@@ -218,3 +220,4 @@ adb shell "cat /data/local/tmp/ntdll.dll | run-as dev.windroid.app sh -c 'cat > 
 - v0.1–v0.4 的历史证据证明探针链路、`wnkernel` 驱动的 `NtKernel` 核心服务，以及真实 `ntdll.dll` 服务槽的门控改写；v0.5.0 增加真实镜像静态加载。**v0.6.0 起，证据进一步覆盖普通 App 进程内真实微软用户态加载器与真实 `cmd.exe` 的受控执行**（见 v0.6.0 节、[ADR-0008](../adr/0008-real-cmd-execution.md)）；v0.7.0 增加用户自备 `cmd-core` `.wdimg` 的系统选择器导入、全量校验、失败保留旧树与自动重跑（见顶部 v0.7.0 节、[ADR-0009](../adr/0009-slim-image-import.md)）。`wnkernel`/`wnpe` 的历史报告仍基于合成 PE 或自制 guest，`wrealimage` 仍只做静态加载；v0.7.0 没有新增对完整 WIM/ISO 或系统启动的支持。
 - 报告中的 PID、地址、耗时每次运行都会变化，属正常现象；**v0.6.0/v0.7.0 完整样本判定**以 `result=PASS checks=70 failures=0 exit=0`、各阶段标题 `stage N/6`、`wnrealinit` 的 `[PASS] cmd.exe` 输出证据与 `result: PASS real Windows ARM64 cmd.exe ran in-process and exited cleanly` 为准；缺少可选样本时 SKIP 不计入检查数（无镜像 v0.7.0 为 47）。v0.5.0 历史证据以 `checks=66` 为准，v0.4.0 以 `checks=65` 为准，v0.3.0 以 `checks=47` 为准，v0.2.0 以 `checks=34` 为准，v0.1.0 以 `checks=14` 为准。
 - v0.5.0 的 `wrealimage` 静态加载器只做解析、重定位和 IAT 校验，不执行任何微软代码；v0.6.0 的真实执行发生在独立的 `wnrealinit` 研究探针中，当前覆盖 `cmd.exe /c ver`、`/c dir C:\` 经重定向到 `C:\` 的输出。仍**没有**交互式控制台、完整 Win32k/GDI、网络、多进程会话、通用异常/APC/线程模型与任意 Windows 应用的广泛兼容；`win32u` 运行时与通用系统服务仍是后续路线图工作。
+- 历史报告中的计数是当时快照：v0.6.0 为 29 个内置/40 个绑定处理器，v0.7.0 为 154 项宿主单测；当前 `bringup/smss-real-image` 实验分支工作树为 30 个内置核心服务名、64 个注册服务名、188 项测试（2027-01-02 重建二进制 188/188；台账快照记录 166，注册表工作并行落地，以 [NT 接口台账](../research/nt-interface-ledger.md) 与实际运行为准）。该分支的真实 `smss.exe` 启动未完成，`WN_SYNC_TP`、`WN_BYPASS_SMSS_INIT` 是非生产诊断捷径；仓库不存在 `RegistryHive`/离线 Hive 解析器，也未注册 `NtEnumerateKey`。本文件最新真机证据仍为 v0.7.0。

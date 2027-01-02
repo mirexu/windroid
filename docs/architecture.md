@@ -4,6 +4,8 @@
 > 本文是 WinDroid 的总架构契约。代码与 RFC 与本文件冲突时，以更新的 ADR 为准；ADR 编号见 [docs/adr/](adr/)。
 >
 > 当前实现附注（v0.7.0，2027-01-01）：M2 已由 ADR-0008 在真机受控验证（六阶段 70/70，真实 `cmd.exe /c ver`、`/c dir C:\`）；v0.7.0 增加用户自备 `cmd-core` `.wdimg` 的系统选择器导入与全量校验（ADR-0009），无镜像 47/47、导入后 70/70、损坏镜像拒绝且保留旧树。导入器只服务精确 8 文件白名单，**不是**通用镜像展开或启动链实现；下文 §5.3/§5.7/§5.10 中的通用多进程、桌面启动链与 ALPC 等仍为长期设计目标。
+>
+> 分支附注（2027-01-02，`bringup/smss-real-image` 实验分支）：主线 v0.7.0 仍是上述已验证基线。本分支在真实镜像启动（`smss.exe`）上做实验：真实 `smss` 启动**未完成**，不属于 v0.7.0；`WN_SYNC_TP`、`WN_BYPASS_SMSS_INIT` 是宿主探针的非生产诊断捷径；仓库不存在 `RegistryHive`/离线 Hive 解析器，也未注册 `NtEnumerateKey`。当前工作树宿主为 30 个内置核心服务名、共 64 个注册服务名（研究分支快照，非发布声明）；详见 [NT 接口台账](research/nt-interface-ledger.md)、[研究笔记索引](research/README.md) 与 §5.3/§5.4/§5.8 的现状附注。
 
 ## 1. 一句话架构
 
@@ -100,7 +102,7 @@ flowchart TB
 3. 从 `SIGSYS` 信息/指令字取出服务号（指令地址处的 `SVC` 立即数），`SyscallTable::resolve` 查表；命中的处理器在 guest 现场上执行。
 4. 结果写回 guest `x0` 并恢复现场。未注册的服务号返回 `STATUS_NOT_IMPLEMENTED` 并记录（带模块名与调用者地址），不得崩溃整个会话。
 - 信号处理函数内不做非异步安全的重活：复杂等待/阻塞操作通过“进入宿主阻塞 → 唤醒后重入 guest”的方式实现，具体协议在实现 `NtWaitForSingleObject` 时定稿。
-- **当前实现进度（v0.6.0）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`）、按名字注册/按 SSN 绑定的 `SyscallTable`、门控桩扫描/改写（`include/windroid/gate_stub.hpp`），以及 `NtKernel`（29 个内置处理器，并支持运行时注册扩展处理器、统一 `NtClose` 路由与宿主页后备）。宿主探针 `wnprobe` 验证 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext`/`TrapFrame` → `SvcTrap` → 寄存器与 PC 写回；`wnkernel` 经真实 SIGSYS 链路驱动 `NtKernel`（20 项）；`wnpe` 加载执行自制 ARM64 PE32+ `hello.exe`（13 项）；`wnrealntdll` 在内存改写真实 `ntdll.dll` 979 个服务桩并用自制 `hello_real.exe` 经真实门控桩调用（18 项）；`wrealimage` 对真实 `cmd.exe` 闭包做静态加载校验（1 项）；**v0.6.0 `wnrealinit` 在同一 App 进程内经真实用户态加载器初始化并执行用户自备的真实 `cmd.exe`**（4 项）。2027-01-01 在 HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）App 域六个阶段合计 **70/70 PASS**，154 项核心宿主单测通过；详见 [evidence](evidence/)、[ADR-0006](adr/0006-gate-stub-rewrite.md)、[ADR-0007](adr/0007-real-image-static-loader.md)、[ADR-0008](adr/0008-real-cmd-execution.md) 与 [host/README.md](../host/README.md)。**尚未完成/边界**：当前是受控研究运行时，不是通用 Windows 环境；没有交互式控制台（CSR/ConDrv）、通用线程与多进程、APC/异常分发、完整 Win32/Win32k 图形/网络/音频/用户态服务，`win32u.dll` 的 1499 个服务桩未改写；真实执行仅覆盖 `wnrealinit` 的 `cmd.exe /c ver` 与 `/c dir C:\` 重定向输出，依赖宿主侧最小目录/NLS/注册表/MUI/CLI 垫片。
+- **当前实现进度（v0.6.0）**：可移植层已实现 `TrapFrame`（`include/windroid/trap_frame.hpp`）、`SvcTrap`（`include/windroid/svc_trap.hpp`）、按名字注册/按 SSN 绑定的 `SyscallTable`、门控桩扫描/改写（`include/windroid/gate_stub.hpp`），以及 `NtKernel`（v0.6.0 时 29 个内置处理器，并支持运行时注册扩展处理器、统一 `NtClose` 路由与宿主页后备；当前实验分支为 30 个内置核心服务名、宿主共注册 64 个服务名，见 [NT 接口台账](research/nt-interface-ledger.md)）。宿主探针 `wnprobe` 验证 raw `svc` → seccomp `SECCOMP_RET_TRAP` → `SIGSYS` → `ucontext`/`TrapFrame` → `SvcTrap` → 寄存器与 PC 写回；`wnkernel` 经真实 SIGSYS 链路驱动 `NtKernel`（20 项）；`wnpe` 加载执行自制 ARM64 PE32+ `hello.exe`（13 项）；`wnrealntdll` 在内存改写真实 `ntdll.dll` 979 个服务桩并用自制 `hello_real.exe` 经真实门控桩调用（18 项）；`wrealimage` 对真实 `cmd.exe` 闭包做静态加载校验（1 项）；**v0.6.0 `wnrealinit` 在同一 App 进程内经真实用户态加载器初始化并执行用户自备的真实 `cmd.exe`**（4 项）。2027-01-01 在 HONOR BKQ-AN00（Android 17 / API 37，arm64-v8a）App 域六个阶段合计 **70/70 PASS**，154 项核心宿主单测通过（v0.6.0/v0.7.0 时点；当前实验分支工作树 188，2027-01-02 重建二进制 188/188 快照，以台账与实际运行为准）；详见 [evidence](evidence/)、[ADR-0006](adr/0006-gate-stub-rewrite.md)、[ADR-0007](adr/0007-real-image-static-loader.md)、[ADR-0008](adr/0008-real-cmd-execution.md) 与 [host/README.md](../host/README.md)。**尚未完成/边界**：当前是受控研究运行时，不是通用 Windows 环境；没有交互式控制台（CSR/ConDrv）、通用线程与多进程、APC/异常分发、完整 Win32/Win32k 图形/网络/音频/用户态服务，`win32u.dll` 的 1499 个服务桩未改写；真实执行仅覆盖 `wnrealinit` 的 `cmd.exe /c ver` 与 `/c dir C:\` 重定向输出，依赖宿主侧最小目录/NLS/合成注册表/MUI/CLI 垫片。
 
 ### 5.3 进程创建
 
@@ -108,11 +110,15 @@ flowchart TB
 - 子进程安装 seccomp、映射 `ntdll` 与目标 PE、建立 PEB/TEB 与 `KUSER_SHARED_DATA`，进入 `LdrInitializeThunk`，之后一切加载行为由原版 `ntdll` 完成。
 - 父子关系、Windows PID/TID 与 Linux pid/tid 的映射、退出码上报集中在 session 的进程表；由宿主 `wait` 回收僵尸进程。
 
+- **实验分支现状（2027-01-02，见 [线程池路径与启动阻塞点](research/threadpool-path.md)）**：真实 `smss.exe` 启动仍未完成。未修改的 `smss` 已推进到 `NtCreateUserProcess`（SSN `0xd1`），因该处理器尚未注册而收到 `STATUS_NOT_IMPLEMENTED`；启动阻塞点在进程创建，而非线程池。`WN_BYPASS_SMSS_INIT` 只是诊断性绕过 `smss` 初始化的非生产捷径。
+
 ### 5.4 线程、寄存器与同步
 
 - 一个 Windows 线程 = 宿主进程内的一个 pthread（或 clone 线程）。每线程拥有 TEB 与 Windows 栈；`x18` 在 guest 执行期间保持为 TEB 指针（Windows ARM64 ABI 的平台寄存器约定）。
 - 等待类服务（事件、互斥体、信号量、可等待计时器、线程/进程对象）由等待分发器实现：先检查对象状态与超时，未满足则阻塞宿主线程，由会话事件源唤醒；可警报（alertable）等待需要 APC 队列支持。
 - 跨进程同步对象的状态位于 session 共享内存，每个对象带等待队列；首个版本允许粗粒度锁，正确性优先。
+
+- **实验分支现状（2027-01-02，见 [线程池路径与启动阻塞点](research/threadpool-path.md)）**：线程运行时仍是 M3 前置缺口——核心只跟踪一个 guest 线程；`NtWaitForSingleObject` 不阻塞（只在对象已置信号时成功），`NtWaitForMultipleObjects` 等待多于 1 个对象未实现，`NtDelayExecution` 未注册；`WN_SYNC_TP` 只是在单个宿主线程上同步调用回调的诊断，不是线程池实现。`wnrealinit` 的 `cmd.exe` 路径也仍是单研究探针线程。
 
 ### 5.5 地址空间与内存
 
@@ -127,7 +133,7 @@ flowchart TB
 - 对象类型：Event/Mutant/Semaphore/Timer/Thread/Process/File/Section/Key/Token/Port（ALPC）/Directory/SymbolicLink 等。每对象有引用计数、类型、名字（可空）、会话内唯一 ID；安全描述符首版为宽松/最小实现，后续再补访问检查。
 - 每进程维护句柄表 `句柄值 → 对象`；跨进程共享通过 session 共享对象表 + 每进程句柄项。关闭句柄、进程退出、最后一个引用释放时触发对象析构/等待唤醒。
 - 命名空间（`\BaseNamedObjects`、`\KnownDlls`、`\Device`、`\REGISTRY` 等）由 session 守护维护。
-- **当前实现进度（M2 v0.6.0）**：`object_manager.hpp` 实现对象/句柄与等待同步服务；`section_manager.hpp` 支持匿名/页文件/文件/真实映像区段、视图物化、重定位与保护，借助宿主页后备让加载器消费的真实映像与数据可读写执行；`file_system.hpp` 支持内存后端与宿主目录后端、创建/打开/读写/查询/设置信息、目录枚举、卷信息、属性与文件位置/重命名/删除。`NtKernel` 保留 29 个内置处理器并按名字注册运行时扩展（`wnrealinit` 共绑定 40 个处理器）；2027-01-01 `wnkernel` 真机 20/20 验证对象、等待、区段、内存、文件与统一关闭，`wnrealinit` 在同一 App 进程内以真实 SIGSYS 链路运行完整 `cmd.exe`。仍属单进程研究运行时：句柄表/对象在进程内，跨进程共享、session 命名空间、多线程同步竞争、异步 I/O、EA/oplock/ACL、完整目录变更通知等未完成，详见头文件与 [ADR-0008](adr/0008-real-cmd-execution.md)。
+- **当前实现进度（M2 v0.6.0）**：`object_manager.hpp` 实现对象/句柄与等待同步服务；`section_manager.hpp` 支持匿名/页文件/文件/真实映像区段、视图物化、重定位与保护，借助宿主页后备让加载器消费的真实映像与数据可读写执行；`file_system.hpp` 支持内存后端与宿主目录后端、创建/打开/读写/查询/设置信息、目录枚举、卷信息、属性与文件位置/重命名/删除。`NtKernel` 保留 29 个内置处理器并按名字注册运行时扩展（`wnrealinit` 共绑定 40 个处理器；均为 v0.6.0 时点数字。当前实验分支内置核心 30 个、宿主共注册 64 个服务名，见 [NT 接口台账](research/nt-interface-ledger.md)）；2027-01-01 `wnkernel` 真机 20/20 验证对象、等待、区段、内存、文件与统一关闭，`wnrealinit` 在同一 App 进程内以真实 SIGSYS 链路运行完整 `cmd.exe`。仍属单进程研究运行时：句柄表/对象在进程内，跨进程共享、session 命名空间、多线程同步竞争、异步 I/O、EA/oplock/ACL、完整目录变更通知等未完成，详见头文件与 [ADR-0008](adr/0008-real-cmd-execution.md)。
 
 ### 5.7 启动链与加载器
 
@@ -135,14 +141,15 @@ flowchart TB
 - `ntdll` 由 `wnkernel` 初始映射后，经 `LdrInitializeThunk` 让 Windows 自己的加载器完成 PEB→`LdrLoadDll`→入口点。任何“替 ntdll 做加载”的捷径都会偏离真实语义，只作为诊断手段。
 - 首个固定验证目标：**Windows 11 Arm 26H1（build 28020 系列）**。镜像来源为用户自行从微软获取的合法渠道；哈希与版本号记录在用户端，不入库。
 
-- **加载器进度（v0.5.0 静态验证 → v0.6.0 真机执行）**：`ApiSetMap`（`.apiset` v6、UTF-16LE、版本回退、调用方感知二级重定向）与 `RealModuleLoader`（导入闭包、转发、`DIR64` 重定位、IAT 修复/校验、延迟导入）在 `wrealimage` 中对真实 `cmd.exe` 5 模块/2439 导入/60 转发/IAT 0 不匹配完成静态验证（[ADR-0007](adr/0007-real-image-static-loader.md)）。**v0.6.0 `wnrealinit` 已把真实执行接上**：它构造最小 PEB/TEB/`KUSER_SHARED_DATA`/`RTL_USER_PROCESS_PARAMETERS`/LDR 表与宿主栈/页后备，加载真实 `ntdll/kernelbase/kernel32/ucrtbase/cmd.exe`、`locale.nls` 与 MUI，建立 KnownDlls/文件/区段/注册表 Hive/系统查询等最小服务，进入真实 `LdrInitializeThunk` 的微软加载器路径；真机输出 `ver`=`Microsoft Windows [Version 10.0.26300.0]`、`dir C:\` 为 437 字节目录列表，进程经 `NtTerminateProcess` 退出码 0（[ADR-0008](adr/0008-real-cmd-execution.md)）。当前仍不是通用启动链：`wnrealinit` 使用受控研究运行时与宿主侧最小 CSR/目录/NLS/资源/CLI 垫片，尚未实现通用多进程 `smss/csrss/wininit` 启动、交互式控制台、完整 ALPC/Win32 子系统，也未对其它 Windows build 或任意程序做兼容承诺（[真实镜像验证](research/real-windows-images.md)、[host/README.md](../host/README.md)）。
+- **加载器进度（v0.5.0 静态验证 → v0.6.0 真机执行）**：`ApiSetMap`（`.apiset` v6、UTF-16LE、版本回退、调用方感知二级重定向）与 `RealModuleLoader`（导入闭包、转发、`DIR64` 重定位、IAT 修复/校验、延迟导入）在 `wrealimage` 中对真实 `cmd.exe` 5 模块/2439 导入/60 转发/IAT 0 不匹配完成静态验证（[ADR-0007](adr/0007-real-image-static-loader.md)）。**v0.6.0 `wnrealinit` 已把真实执行接上**：它构造最小 PEB/TEB/`KUSER_SHARED_DATA`/`RTL_USER_PROCESS_PARAMETERS`/LDR 表与宿主栈/页后备，加载真实 `ntdll/kernelbase/kernel32/ucrtbase/cmd.exe`、`locale.nls` 与 MUI，建立 KnownDlls/文件/区段/合成注册表查询/系统查询等最小服务（**无离线 Hive 解析**），进入真实 `LdrInitializeThunk` 的微软加载器路径；真机输出 `ver`=`Microsoft Windows [Version 10.0.26300.0]`、`dir C:\` 为 437 字节目录列表，进程经 `NtTerminateProcess` 退出码 0（[ADR-0008](adr/0008-real-cmd-execution.md)）。当前仍不是通用启动链：`wnrealinit` 使用受控研究运行时与宿主侧最小 CSR/目录/NLS/资源/CLI 垫片，尚未实现通用多进程 `smss/csrss/wininit` 启动、交互式控制台、完整 ALPC/Win32 子系统，也未对其它 Windows build 或任意程序做兼容承诺（[真实镜像验证](research/real-windows-images.md)、[host/README.md](../host/README.md)）。真实 `smss.exe` 启动仅为实验分支探索且**未完成**，不属于 v0.7.0 发布范围；诊断捷径见 §5.3/§5.4。
 
 ### 5.8 文件系统与注册表
 
 - 文件系统：`C:\` 基于解包镜像（覆盖层写时复制到 App 私有目录），`Z:\` 映射到用户选择的宿主目录（SAF/共享存储的桥接）；路径大小写不敏感；共享模式与锁表在会话内维护。
 - `NtCreateFile/NtOpenFile/NtReadFile/NtWriteFile/NtQueryDirectoryFile/NtQueryInformationFile/NtSetInformationFile/NtDeviceIoControlFile` 为首批文件服务；AFD（网络）、命名管道、mailslot 等设备另设类型处理器。
 - 注册表：解析离线 hive（`SYSTEM`/`SOFTWARE`/`SAM`/`SECURITY`/`DEFAULT` 与用户 `NTUSER.DAT`），读取走内存索引；写入进追加日志/覆盖层，退出时合并，不直接破坏原 hive 文件。
-- **当前实现进度（v0.6.0）**：`MemoryFileBackend` 与 `HostDirectoryBackend` 已实现；文件服务支持六种 CreateDisposition、共享模式、大小写不敏感路径、创建/打开/读写、查询信息、`NtQueryDirectoryFile`/`NtQueryDirectoryFileEx`、`NtQueryAttributesFile`/`NtQueryFullAttributesFile`、`NtQueryVolumeInformationFile`、`NtSetInformationFile`（位置/重命名/删除/基本类）等；`wnrealinit` 使用 `C:\` 宿主目录后端（`files/root/`）完成真实 `cmd.exe` 的 NLS/MUI/配置读取与重定向输出。离线注册表 Hive 解析与最小 `NtOpenKey`/`NtQueryValueKey`/`NtEnumerateKey` 路径已用于加载器配置查询。尚未实现完整可写注册表覆盖层/合并、`NtDeviceIoControlFile`/AFD 网络、ACL/共享锁跨进程语义、重解析点/稀疏/压缩/加密/配额、异步 I/O 与 `regedit` 可视化；`C:\` 当前直接映射宿主目录，没有通用只读镜像+可写覆盖层。
+- **注册表实现状态（2027-01-02）**：以上离线 Hive 解析/写覆盖层是 **M3 设计目标，尚未实现**；当前树不存在 `RegistryHive`/Hive 读取器。真实探针路径目前只有 `wnrealinit` 内的**合成/固定命名空间查询**（`NtOpenKey`/`NtQueryValueKey` 等对固定键与固定值应答，写入不持久化，见 [注册表子系统研究](research/registry-subsystem.md)）；**没有离线 Hive 解析器，也没有 `NtEnumerateKey` 处理器**。实验分支已另行入库可单测的内存键树与注册表服务（`include/windroid/registry.hpp`、`src/registry_*.cpp`），尚未接入 `NtKernel`/`wnrealinit` 的真实探针路由，仍不读取 Hive（以当前树与 [NT 接口台账](research/nt-interface-ledger.md) 为准）。
+- **当前实现进度（v0.6.0）**：`MemoryFileBackend` 与 `HostDirectoryBackend` 已实现；文件服务支持六种 CreateDisposition、共享模式、大小写不敏感路径、创建/打开/读写、查询信息、`NtQueryDirectoryFile`/`NtQueryDirectoryFileEx`、`NtQueryAttributesFile`/`NtQueryFullAttributesFile`、`NtQueryVolumeInformationFile`、`NtSetInformationFile`（位置/重命名/删除/基本类）等；`wnrealinit` 使用 `C:\` 宿主目录后端（`files/root/`）完成真实 `cmd.exe` 的 NLS/MUI/配置读取与重定向输出。注册表仅由宿主侧合成/固定查询应答（见上条），**不是** Hive 解析；尚未实现完整可写注册表覆盖层/合并、`NtDeviceIoControlFile`/AFD 网络、ACL/共享锁跨进程语义、重解析点/稀疏/压缩/加密/配额、异步 I/O 与 `regedit` 可视化；`C:\` 当前直接映射宿主目录，没有通用只读镜像+可写覆盖层。
 
 ### 5.9 窗口、图形、输入
 
@@ -227,5 +234,5 @@ WinDroid/
 ## 13. 相关文档
 
 - [愿景与定位](vision.md) · [路线图](roadmap.md) · [术语表](glossary.md)
-- ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 AGPL-3.0](adr/0003-license-agpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md) · [0006 门控桩改写](adr/0006-gate-stub-rewrite.md) · [0007 真实镜像静态加载器](adr/0007-real-image-static-loader.md)
-- 研究笔记：[内存模型与地址空间](research/memory-model.md)
+- ADR：[0001 用户态 NT 内核](adr/0001-user-mode-nt-kernel.md) · [0002 Clean-room](adr/0002-clean-room-from-scratch.md) · [0003 AGPL-3.0](adr/0003-license-agpl-3.0.md) · [0004 x64 经 Prism](adr/0004-x64-via-prism.md) · [0005 动态绑定服务号](adr/0005-dynamic-service-binding.md) · [0006 门控桩改写](adr/0006-gate-stub-rewrite.md) · [0007 真实镜像静态加载器](adr/0007-real-image-static-loader.md) · [0008 真实命令执行](adr/0008-real-cmd-execution.md) · [0009 精简镜像导入](adr/0009-slim-image-import.md)
+- 研究笔记：[研究笔记索引](research/README.md) · [内存模型与地址空间](research/memory-model.md) · [真实镜像验证](research/real-windows-images.md) · [注册表子系统研究](research/registry-subsystem.md) · [线程池路径与启动阻塞点](research/threadpool-path.md)
